@@ -24,7 +24,7 @@ public static class Vision
     public static IReadOnlyList<Pose> RecipePoints { get; } = Array.AsReadOnly<Pose>(
         [new(58,48,25), new(142,48,25), new(142,102,25), new(58,102,25)]);
 
-    public static GrayFrame CaptureWorkpiece(Pose pose, int defect, int? pointIndex = null)
+    public static GrayFrame CaptureWorkpiece(Pose pose, int defect, int? pointIndex = null, int defectHoleIndex = 2)
     {
         const int width = 420, height = 320;
         const double holeRadius = 4.25;
@@ -39,7 +39,8 @@ public static class Vision
             ? [projectedHoles[index]]
             : projectedHoles.Where(hole => hole.X-radiusPixels > 0 && hole.X+radiusPixels < width-1
                 && hole.Y-radiusPixels > 0 && hole.Y+radiusPixels < height-1).ToArray();
-        if (defect == 2) holes[2] = holes[2] with { X = holes[2].X + 3.5 };
+        int targetHole = Math.Clamp(defectHoleIndex, 0, holes.Length - 1);
+        if (defect == 2) holes[targetHole] = holes[targetHole] with { X = holes[targetHole].X + 3.5 };
         for (int y = 0; y < height; y++)
         {
             double surfaceY = centerY-(y-height/2.0)/scale;
@@ -50,7 +51,7 @@ public static class Vision
                 pixels[y*width+x] = 218;
                 for (int i = 0; i < holes.Length; i++)
                 {
-                    if (i == 2 && defect == 1) continue;
+                    if (i == targetHole && defect == 1) continue;
                     double dx = surfaceX-holes[i].X, dy = surfaceY-holes[i].Y;
                     if (dx*dx+dy*dy <= holeRadius*holeRadius) { pixels[y*width+x] = 35; break; }
                 }

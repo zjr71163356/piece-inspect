@@ -68,6 +68,7 @@ public class StationViewModel : INotifyPropertyChanged
     private CancellationTokenSource? autoProductionCts;
     private string traceFilterText = "";
     private bool onlyShowNg;
+    private bool isQueryingHistory;
     private InspectionRow? selectedResult;
 
     public string LotNumber
@@ -106,8 +107,8 @@ public class StationViewModel : INotifyPropertyChanged
     public int LotOkCount => lotOkCount;
     public int LotNgCount => lotNgCount;
     public string LotSummaryText => lotTotalCount == 0
-        ? $"{LotNumber} · 已检 0 件 · 良率 —"
-        : $"{LotNumber} · 已检 {lotTotalCount} 件 · OK {lotOkCount} · NG {lotNgCount} · 良率 {(double)lotOkCount * 100 / lotTotalCount:F1}%";
+        ? $"{LotNumber} · 0件 · 良率 —"
+        : $"{LotNumber} · {lotTotalCount}件 · OK {lotOkCount} / NG {lotNgCount} · 良率 {(double)lotOkCount * 100 / lotTotalCount:F1}%";
     public bool IsAutoProducing => autoProductionCts is not null;
     public string AutoProductionButton => IsAutoProducing ? "停止自动生产" : "自动连续生产";
     public string TraceFilterText
@@ -131,7 +132,32 @@ public class StationViewModel : INotifyPropertyChanged
         }
     }
     public string SqlStorageStatus => sqlRepository is null ? "保存位置：本地文件" : "保存位置：SQL Server 和本地文件";
-    public int DefectIndex { get; set; }
+    public string HistoryQueryButtonText => sqlRepository is null ? "加载历史" : "查库刷新";
+    public bool IsQueryingHistory
+    {
+        get => isQueryingHistory;
+        private set
+        {
+            if (isQueryingHistory == value) return;
+            isQueryingHistory = value;
+            Notify();
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+    private int defectIndex;
+    private int randomWorkpieceDefect;
+    private int randomWorkpieceHole = 2;
+    public int DefectIndex
+    {
+        get => defectIndex;
+        set
+        {
+            if (defectIndex == value) return;
+            defectIndex = value;
+            if (value == 3) RollWorkpieceDefect();
+            Notify();
+        }
+    }
     private bool usePylon;
     private bool failNextPylonFrame;
     private bool useHardwareTrigger;
@@ -281,6 +307,7 @@ public class StationViewModel : INotifyPropertyChanged
     public ICommand LoadWorkpieceCommand { get; }
     public ICommand UnloadWorkpieceCommand { get; }
     public ICommand ToggleAutoProductionCommand { get; }
+    public ICommand QueryHistoryCommand { get; }
     public ICommand ClearTraceFilterCommand { get; }
     public ICommand OpenCaptureDirectoryCommand { get; }
     public ICommand CaptureCommand { get; }
@@ -340,6 +367,7 @@ public class StationViewModel : INotifyPropertyChanged
         LoadWorkpieceCommand = new ActionCommand(() => LoadNextWorkpiece(autoIncrement: true), () => CanOperate && !IsAutoProducing);
         UnloadWorkpieceCommand = new ActionCommand(UnloadCurrentWorkpiece, () => CanOperate && !IsAutoProducing && WorkpieceStage != WorkpieceStage.Empty);
         ToggleAutoProductionCommand = new ActionCommand(async () => await ToggleAutoProductionAsync(), () => IsAutoProducing || CanOperate);
+        QueryHistoryCommand = new ActionCommand(async () => await QueryHistoryAsync(), () => !IsQueryingHistory && !busy);
         ClearTraceFilterCommand = new ActionCommand(() => { TraceFilterText = ""; OnlyShowNg = false; });
         OpenCaptureDirectoryCommand = new ActionCommand(OpenCaptureDirectory);
         MoveCommand = new ActionCommand(() => Run(async token => await Motion.MoveAsync(ParseTarget(), Parse(Speed,1,150),token)), () => CanOperate);
@@ -374,7 +402,7 @@ public class StationViewModel : INotifyPropertyChanged
         JogCommands = Enumerable.Range(0,6).Select(index => (ICommand)new ActionCommand(() => Run(token => Jog(index,token)), () => CanOperate)).ToArray();
         Motion.PositionChanged += _ => Notify(nameof(Coordinates));
         ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
-        if (sqlRepository is not null) _ = LoadSqlHistoryAsync();
+        if (sqlRepository is not null) _ = LoadHistoryAsync(keyword: null, onlyNg: false, replaceExisting: false, limit: 100);
     }
 
     private async void Run(Func<CancellationToken,Task> action) => await RunOperation(action);
@@ -527,11 +555,22 @@ public class StationViewModel : INotifyPropertyChanged
         }
         InspectionSequenceStarted?.Invoke();
         ClearImageOverlay?.Invoke();
+        if (DefectIndex == 3) RollWorkpieceDefect();
         WorkpieceStage = WorkpieceStage.Loaded;
         ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
         Status = $"已上料 · {ActiveBarcodeDisplay}";
         Log($"上料完成 · {LotNumber} · {ActiveBarcodeDisplay}");
     }
+
+    private void RollWorkpieceDefect()
+    {
+        double roll = Random.Shared.NextDouble();
+        randomWorkpieceDefect = roll < 0.60 ? 0 : roll < 0.80 ? 1 : 2;
+        randomWorkpieceHole = Random.Shared.Next(0, Vision.RecipePoints.Count);
+    }
+
+    private (int Defect, int DefectHole) ResolveCurrentDefect() =>
+        DefectIndex == 3 ? (randomWorkpieceDefect, randomWorkpieceHole) : (DefectIndex, 2);
 
     private void UnloadCurrentWorkpiece()
     {
@@ -795,16 +834,18 @@ public class StationViewModel : INotifyPropertyChanged
     private async Task CaptureManualAsync(CancellationToken token)
     {
         DisarmStandbyHardware();
-        await RunInspection("Manual", null, null, token, async run =>
+        bool? passed = await RunInspection("Manual", null, null, token, async run =>
         {
             InspectionSequenceStarted?.Invoke();
+            if (DefectIndex == 3 && WorkpieceStage is WorkpieceStage.SortedOk or WorkpieceStage.SortedNg)
+                RollWorkpieceDefect();
+            var (defect, defectHole) = ResolveCurrentDefect();
             if (!UseHardwareTrigger)
             {
-                var scene = Vision.CaptureWorkpiece(Motion.Position, DefectIndex);
+                var scene = Vision.CaptureWorkpiece(Motion.Position, defect, defectHoleIndex: defectHole);
                 return await Inspect(await Acquire(scene, UsePylon, token), "手动", token, run: run);
             }
 
-            int defect = DefectIndex;
             bool pylon = UsePylon;
             int timeoutMs = activeRecipe.TriggerTimeoutMs;
             var options = new CameraSessionOptions(
@@ -824,7 +865,7 @@ public class StationViewModel : INotifyPropertyChanged
             using var session = await OpenCameraSessionAsync(
                 options,
                 pylon,
-                pulse => BuildWorkpieceScene(pulse.LatchedPose, defect, pulse.TargetHole, recipe: null, pylon),
+                pulse => BuildWorkpieceScene(pulse.LatchedPose, defect, defectHole, pulse.TargetHole, recipe: null, pylon),
                 () =>
                 {
                     if (!failFrame) return false;
@@ -846,6 +887,7 @@ public class StationViewModel : INotifyPropertyChanged
             var frame = await ReadTriggeredFrameAsync(session, timeoutMs, "手动", token);
             return await Inspect(frame, "硬触发", token, run: run);
         });
+        if (passed.HasValue) RecordWorkpieceVerdict(passed.Value);
     }
 
     private async Task ToggleHardwareArmAsync()
@@ -871,7 +913,11 @@ public class StationViewModel : INotifyPropertyChanged
             var session = await OpenCameraSessionAsync(
                 options,
                 pylon,
-                pulse => BuildWorkpieceScene(pulse.LatchedPose, DefectIndex, pulse.TargetHole, recipe: null, pylon),
+                pulse =>
+                {
+                    var (defect, defectHole) = ResolveCurrentDefect();
+                    return BuildWorkpieceScene(pulse.LatchedPose, defect, defectHole, pulse.TargetHole, recipe: null, pylon);
+                },
                 () => ConsumeFailNextPylonFrame(pylon),
                 cts.Token);
             if (closed || !UseHardwareTrigger)
@@ -924,8 +970,9 @@ public class StationViewModel : INotifyPropertyChanged
                 try
                 {
                     InspectionSequenceStarted?.Invoke();
-                    await RunInspection("Manual", null, null, stopping,
+                    bool? passed = await RunInspection("Manual", null, null, stopping,
                         run => Inspect(delivery.Frame, "硬触发", stopping, run: run));
+                    if (passed.HasValue) RecordWorkpieceVerdict(passed.Value);
                     Status = $"硬触发 Line1 #{delivery.Frame.TriggerSequence} 已处理 · 继续监听";
                 }
                 catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
@@ -972,9 +1019,9 @@ public class StationViewModel : INotifyPropertyChanged
         return true;
     }
 
-    private static GrayFrame BuildWorkpieceScene(Pose pose, int defect, int? targetHole, DetectionRecipe? recipe, bool pylon)
+    private static GrayFrame BuildWorkpieceScene(Pose pose, int defect, int defectHole, int? targetHole, DetectionRecipe? recipe, bool pylon)
     {
-        var scene = Vision.CaptureWorkpiece(pose, defect, targetHole);
+        var scene = Vision.CaptureWorkpiece(pose, defect, targetHole, defectHole);
         if (recipe is null) return scene;
         scene = scene with { PositionToleranceMm = recipe.ToleranceMm, ExposureUs = recipe.ExposureUs };
         if (!pylon && recipe.ExposureUs != DetectionRecipe.DefaultExposureUs)
@@ -1027,16 +1074,16 @@ public class StationViewModel : INotifyPropertyChanged
     {
         DisarmStandbyHardware();
         double speed = Parse(Speed, 1, 150);
-        int defect = DefectIndex;
+        var (defect, defectHole) = ResolveCurrentDefect();
         bool pylon = UsePylon;
         InspectionSequenceStarted?.Invoke();
         return UseHardwareTrigger
-            ? await RunHardwareRecipeAsync(recipe, speed, defect, pylon, token, jobId, run)
-            : await RunSoftwareRecipeAsync(recipe, speed, defect, pylon, token, jobId, run);
+            ? await RunHardwareRecipeAsync(recipe, speed, defect, defectHole, pylon, token, jobId, run)
+            : await RunSoftwareRecipeAsync(recipe, speed, defect, defectHole, pylon, token, jobId, run);
     }
 
     private async Task<bool?> RunSoftwareRecipeAsync(
-        DetectionRecipe recipe, double speed, int defect, bool pylon,
+        DetectionRecipe recipe, double speed, int defect, int defectHole, bool pylon,
         CancellationToken token, Guid? jobId, InspectionRun? run)
     {
         var options = new CameraSessionOptions(CameraTriggerMode.Software, ExposureUs: recipe.ExposureUs, TimeoutMs: recipe.TriggerTimeoutMs);
@@ -1089,7 +1136,7 @@ public class StationViewModel : INotifyPropertyChanged
                     await Task.Delay(recipe.SettleMs, pipelineCts.Token);
                 pipelineCts.Token.ThrowIfCancellationRequested();
 
-                var scene = BuildWorkpieceScene(Motion.Position, defect, point.TargetHole, recipe, pylon);
+                var scene = BuildWorkpieceScene(Motion.Position, defect, defectHole, point.TargetHole, recipe, pylon);
                 GrayFrame frame;
                 if (session is not null)
                 {
@@ -1130,7 +1177,7 @@ public class StationViewModel : INotifyPropertyChanged
     }
 
     private async Task<bool?> RunHardwareRecipeAsync(
-        DetectionRecipe recipe, double speed, int defect, bool pylon,
+        DetectionRecipe recipe, double speed, int defect, int defectHole, bool pylon,
         CancellationToken token, Guid? jobId, InspectionRun? run)
     {
         var options = new CameraSessionOptions(
@@ -1142,7 +1189,7 @@ public class StationViewModel : INotifyPropertyChanged
         using var session = await OpenCameraSessionAsync(
             options,
             pylon,
-            pulse => BuildWorkpieceScene(pulse.LatchedPose, defect, pulse.TargetHole, recipe, pylon),
+            pulse => BuildWorkpieceScene(pulse.LatchedPose, defect, defectHole, pulse.TargetHole, recipe, pylon),
             () => ConsumeFailNextPylonFrame(pylon),
             token);
 
@@ -1415,10 +1462,16 @@ public class StationViewModel : INotifyPropertyChanged
             }
             if (!string.IsNullOrWhiteSpace(row.ImagePath) && File.Exists(row.ImagePath))
             {
-                var frame = Vision.Load(row.ImagePath, new Pose(row.X, row.Y, row.Z));
+                var frame = Vision.Load(row.ImagePath, new Pose(row.X, row.Y, row.Z)) with
+                {
+                    TriggerKind = string.IsNullOrWhiteSpace(row.TriggerKind) ? "历史记录" : row.TriggerKind
+                };
                 ShowFrame(frame);
                 FrameInfo = $"[历史回看 · {row.LotNumber} / {row.Barcode} / {row.Point}] " + FrameInfo;
-                ClearImageOverlay?.Invoke();
+                if (row.CapturedInspection is not null)
+                    ReplayInspected?.Invoke(frame, row.CapturedInspection);
+                else
+                    ClearImageOverlay?.Invoke();
                 return;
             }
             Log($"历史回看不可用：{row.Barcode} {row.Point} 未找到原图文件");
@@ -1442,21 +1495,41 @@ public class StationViewModel : INotifyPropertyChanged
         }
     }
 
-    private async Task LoadSqlHistoryAsync()
+    private Task QueryHistoryAsync() =>
+        LoadHistoryAsync(TraceFilterText, OnlyShowNg, replaceExisting: true, limit: 200);
+
+    private async Task LoadHistoryAsync(string? keyword, bool onlyNg, bool replaceExisting, int limit)
     {
+        if (IsQueryingHistory || closed) return;
+        IsQueryingHistory = true;
+        string sourceName = sqlRepository is not null ? "SQL Server" : "本地历史文件";
         try
         {
-            var history = await sqlRepository!.LoadRecentPointsAsync(100);
-            if (history.Count == 0 || closed) return;
+            IReadOnlyList<InspectionRow> history = sqlRepository is not null
+                ? await sqlRepository.QueryPointsAsync(keyword, onlyNg, limit)
+                : await Task.Run(() => HistoryRecordParser.LoadLocalHistory(captureDirectory, keyword, onlyNg, limit));
+            if (closed) return;
             await RunOnUiAsync(() =>
             {
+                if (replaceExisting) Results.Clear();
                 foreach (var row in history) Results.Add(row);
-                Log($"已从 SQL Server 加载最近 {history.Count} 条历史检测记录");
+                ResultsView.Refresh();
+                SyncLotStatsFromRows(Results);
+                Status = $"已从{sourceName}加载 {history.Count} 条记录";
+                Log($"已从 {sourceName} 查询到 {history.Count} 条检测记录");
             });
         }
         catch (Exception error)
         {
-            _ = RunOnUiAsync(() => Log("启动加载 SQL Server 历史记录失败 · " + error.Message));
+            _ = RunOnUiAsync(() =>
+            {
+                Status = $"{sourceName}查询失败";
+                Log($"从 {sourceName} 读取历史记录失败 · {error.Message}");
+            });
+        }
+        finally
+        {
+            if (!closed) await RunOnUiAsync(() => IsQueryingHistory = false);
         }
     }
 
@@ -1488,16 +1561,40 @@ public class StationViewModel : INotifyPropertyChanged
         FrameInfo = $"{frame.Source} · {frame.Width} × {frame.Height}{scale}{trigger} · {frame.CapturedAt:HH:mm:ss.fff}";
     }
 
+    private void SyncLotStatsFromRows(IEnumerable<InspectionRow> rows)
+    {
+        var judged = rows.Where(r => r.Result is "OK" or "NG").ToList();
+        string currentLot = LotNumber.Trim();
+        var scoped = judged.Where(r => string.Equals(r.LotNumber, currentLot, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (scoped.Count == 0) scoped = judged;
+
+        var workpieces = scoped
+            .GroupBy(r => string.IsNullOrWhiteSpace(r.Barcode) ? r.Time : $"{r.LotNumber}|{r.Barcode}", StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        lotTotalCount = workpieces.Count;
+        lotNgCount = workpieces.Count(group => group.Any(r => r.Result == "NG"));
+        lotOkCount = lotTotalCount - lotNgCount;
+        Notify(nameof(LotTotalCount));
+        Notify(nameof(LotOkCount));
+        Notify(nameof(LotNgCount));
+        Notify(nameof(LotSummaryText));
+    }
+
     private void LoadImage()
     {
         var dialog = new OpenFileDialog { Filter = "图像|*.png;*.bmp;*.jpg;*.jpeg;*.tif;*.tiff", Title = "导入标准四孔板图像" };
         if (dialog.ShowDialog() == true)
-            Run(async token => await RunInspection("Import", null, null, token, async run =>
+            Run(async token =>
             {
-                var pose = Motion.Position;
-                var frame = await Task.Run(() => Vision.Load(dialog.FileName, pose), token);
-                return await Inspect(frame, "导入", token, run: run);
-            }));
+                bool? passed = await RunInspection("Import", null, null, token, async run =>
+                {
+                    var pose = Motion.Position;
+                    var frame = await Task.Run(() => Vision.Load(dialog.FileName, pose), token);
+                    return await Inspect(frame, "导入", token, run: run);
+                });
+                if (passed.HasValue) RecordWorkpieceVerdict(passed.Value);
+            });
     }
 
     private void Export()

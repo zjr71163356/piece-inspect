@@ -87,7 +87,10 @@ internal sealed class SqlInspectionRepository(string connectionString)
         await ExecuteAsync(command);
     }
 
-    public async Task<IReadOnlyList<InspectionRow>> LoadRecentPointsAsync(int limit = 100)
+    public async Task<IReadOnlyList<InspectionRow>> QueryPointsAsync(
+        string? keyword = null,
+        bool onlyNg = false,
+        int limit = 200)
     {
         using var connection = new SqlConnection(connectionString);
         using var command = connection.CreateCommand();
@@ -98,19 +101,34 @@ internal sealed class SqlInspectionRepository(string connectionString)
                 ISNULL(w.LotNumber, N'') AS LotNumber,
                 w.SerialNumber,
                 ISNULL(r.RecipeName, r.Mode) AS RecipeName,
-                p.ImagePath
+                p.ImagePath,
+                p.ResultJson
             FROM dbo.InspectionPointResult AS p
             JOIN dbo.InspectionRun AS r ON r.RunId = p.RunId
             JOIN dbo.Workpiece AS w ON w.WorkpieceId = r.WorkpieceId
+            WHERE (@OnlyNg = 0 OR p.Verdict = 'NG')
+              AND (
+                    @Keyword IS NULL
+                    OR w.SerialNumber LIKE @Keyword
+                    OR ISNULL(w.LotNumber, N'') LIKE @Keyword
+                    OR p.PointName LIKE @Keyword
+                    OR ISNULL(r.RecipeName, r.Mode) LIKE @Keyword
+                    OR p.Detail LIKE @Keyword
+                  )
             ORDER BY p.CapturedAtUtc DESC;
             """;
         command.Parameters.Add("@Limit", SqlDbType.Int).Value = limit;
+        command.Parameters.Add("@OnlyNg", SqlDbType.Bit).Value = onlyNg;
+        string? pattern = string.IsNullOrWhiteSpace(keyword) ? null : $"%{keyword.Trim()}%";
+        command.Parameters.Add("@Keyword", SqlDbType.NVarChar, 120).Value = (object?)pattern ?? DBNull.Value;
         await connection.OpenAsync();
         using var reader = await command.ExecuteReaderAsync();
         var rows = new List<InspectionRow>();
         while (await reader.ReadAsync())
         {
             var localTime = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc).ToLocalTime();
+            string? resultJson = reader.IsDBNull(11) ? null : reader.GetString(11);
+            var (triggerKind, inspection) = HistoryRecordParser.ParseResultJson(resultJson, "SQL 记录");
             rows.Add(new InspectionRow(
                 localTime.ToString("yyyy-MM-dd HH:mm:ss.fff"),
                 reader.GetString(1),
@@ -122,11 +140,15 @@ internal sealed class SqlInspectionRepository(string connectionString)
                 LotNumber: reader.GetString(7),
                 Barcode: reader.GetString(8),
                 RecipeName: reader.GetString(9),
-                TriggerKind: "历史记录",
-                ImagePath: reader.IsDBNull(10) ? null : reader.GetString(10)));
+                TriggerKind: triggerKind,
+                ImagePath: reader.IsDBNull(10) ? null : reader.GetString(10),
+                CapturedInspection: inspection));
         }
         return rows;
     }
+
+    public Task<IReadOnlyList<InspectionRow>> LoadRecentPointsAsync(int limit = 100) =>
+        QueryPointsAsync(keyword: null, onlyNg: false, limit: limit);
 
     private static async Task ExecuteAsync(SqlCommand command)
     {

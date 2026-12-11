@@ -15,6 +15,12 @@
   <!-- Obsidian Black Top Equipment Header with Precision Orange Accents -->
   <Border Background="{StaticResource Obsidian}" CornerRadius="8" Padding="14,8">
    <DockPanel VerticalAlignment="Center">
+    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="12,0,0,0">
+     <Button Content="停止" Style="{StaticResource DarkButton}" Command="{Binding StopCommand}" MinWidth="74"/>
+     <Button Content="模拟急停" Style="{StaticResource DangerButton}" Command="{Binding EmergencyCommand}" MinWidth="92"/>
+     <Button Content="复位急停" Command="{Binding ResetCommand}" MinWidth="88"/>
+    </StackPanel>
+
     <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
      <Border Width="4" Height="36" Background="{StaticResource AccentBright}" CornerRadius="2" Margin="0,0,12,0" VerticalAlignment="Center"/>
      <StackPanel>
@@ -34,12 +40,6 @@
        </Border>
       </StackPanel>
      </StackPanel>
-    </StackPanel>
-
-    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
-     <Button Content="停止" Style="{StaticResource DarkButton}" Command="{Binding StopCommand}" MinWidth="74"/>
-     <Button Content="模拟急停" Style="{StaticResource DangerButton}" Command="{Binding EmergencyCommand}" MinWidth="92"/>
-     <Button Content="复位急停" Command="{Binding ResetCommand}" MinWidth="88"/>
     </StackPanel>
    </DockPanel>
   </Border>
@@ -220,6 +220,7 @@
           <ComboBoxItem Content="正常孔板"/>
           <ComboBoxItem Content="模拟缺孔（P3）"/>
           <ComboBoxItem Content="模拟孔位偏移（P3）"/>
+          <ComboBoxItem Content="随机缺陷（模拟产线）"/>
          </ComboBox>
          <CheckBox Grid.Column="1" Content="硬件触发" IsChecked="{Binding UseHardwareTrigger}" IsEnabled="{Binding CanOperate}" Margin="8,0,4,0"/>
         </Grid>
@@ -309,9 +310,14 @@
      <!-- Top-right inline traceability toolbar aligned with tab header -->
      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,-2,0,0">
       <TextBlock Text="筛选" Foreground="{StaticResource TextSecondary}" FontSize="12" VerticalAlignment="Center" Margin="0,0,4,0"/>
-      <TextBox Text="{Binding TraceFilterText, UpdateSourceTrigger=PropertyChanged}" Width="125" Padding="6,3" Margin="0,0,8,0"
-               ToolTip="按批次号、工件条码、点位或详情搜索" VerticalAlignment="Center"/>
-      <CheckBox Content="仅看 NG" IsChecked="{Binding OnlyShowNg}" Margin="0,0,8,0" VerticalAlignment="Center"/>
+      <TextBox Text="{Binding TraceFilterText, UpdateSourceTrigger=PropertyChanged}" Width="118" Padding="6,3" Margin="0,0,6,0"
+               ToolTip="按批次号、工件条码、点位或详情搜索，按回车执行查库/加载历史" VerticalAlignment="Center">
+       <TextBox.InputBindings>
+        <KeyBinding Key="Enter" Command="{Binding QueryHistoryCommand}"/>
+       </TextBox.InputBindings>
+      </TextBox>
+      <CheckBox Content="仅看 NG" IsChecked="{Binding OnlyShowNg}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+      <Button Content="{Binding HistoryQueryButtonText}" Style="{StaticResource PrimaryButton}" Command="{Binding QueryHistoryCommand}" Padding="9,4" Margin="0,0,5,0" VerticalAlignment="Center"/>
       <Button Content="清空" Command="{Binding ClearTraceFilterCommand}" Padding="8,4" Margin="0,0,5,0" VerticalAlignment="Center"/>
       <Button Content="存图目录" Command="{Binding OpenCaptureDirectoryCommand}" Padding="8,4" Margin="0,0,5,0" VerticalAlignment="Center"/>
       <Button Content="导出 CSV" Style="{StaticResource DarkButton}" Command="{Binding ExportCommand}" Padding="9,4" Margin="0" VerticalAlignment="Center"/>

@@ -71,14 +71,62 @@ public static class Verification
             station.ClearTraceFilterCommand.Execute(null);
             Check(station.ResultsView.Cast<InspectionRow>().Count() == station.Results.Count, "Clear filter did not restore all rows");
 
-            // 4. New lot resets counters & advances lot number.
+            // 4. Multi-hole defect generation + random defect mode + manual capture yield update.
+            var p1Missing = Vision.Inspect(Vision.CaptureWorkpiece(Vision.RecipePoints[0], defect: 1, pointIndex: 0, defectHoleIndex: 0));
+            Check(!p1Missing.Passed && p1Missing.Defects.Single().Kind == "缺孔", "Multi-hole P1 missing defect failed");
+            var p4Shifted = Vision.Inspect(Vision.CaptureWorkpiece(Vision.RecipePoints[3], defect: 2, pointIndex: 3, defectHoleIndex: 3));
+            Check(!p4Shifted.Passed && p4Shifted.Defects.Single().Kind == "孔位偏移", "Multi-hole P4 shifted defect failed");
+
             string firstLot = station.LotNumber;
             station.NewLotCommand.Execute(null);
             Check(station.LotNumber != firstLot && station.LotTotalCount == 0 && station.WorkpieceBarcode == "WP-0001",
                 "NewLotCommand did not reset counters or increment lot number");
+            station.TargetX = "100";
+            station.TargetY = "75";
+            station.TargetZ = "25";
+            station.MoveCommand.Execute(null);
+            PumpUntil(() => station.CanOperate, 5);
+            station.DefectIndex = 0;
+            station.CaptureCommand.Execute(null);
+            PumpUntil(() => station.CanOperate, 5);
+            Check(station.LotTotalCount == 1 && station.LotOkCount == 1 && station.LotSummaryText.Contains("100.0%"),
+                "Manual capture did not update lot yield: " + station.LotSummaryText);
+            station.DefectIndex = 3;
+            station.CaptureCommand.Execute(null);
+            PumpUntil(() => station.CanOperate, 5);
+            Check(station.LotTotalCount == 2, "Random defect mode manual capture did not update lot count");
+            station.Close();
+            station = null;
+
+            // 5. Cross-restart history query & full defect annotation replay from persisted JSON/PNG.
+            var reopened = new StationViewModel(directory);
+            try
+            {
+                reopened.TraceFilterText = "WP-0001";
+                reopened.OnlyShowNg = true;
+                reopened.QueryHistoryCommand.Execute(null);
+                PumpUntil(() => !reopened.IsQueryingHistory && reopened.Results.Count == 1, 5);
+                var reloadedNg = reopened.Results[0];
+                Check(reopened.LotTotalCount == 1 && reopened.LotNgCount == 1 && reopened.LotSummaryText.Contains("0.0%"),
+                    "History query did not synchronize lot yield: " + reopened.LotSummaryText);
+                Check(reloadedNg.Barcode == "WP-0001" && reloadedNg.Point == "P3" && reloadedNg.Result == "NG" &&
+                    reloadedNg.CapturedInspection is { Defects.Count: 1 } && reloadedNg.CapturedInspection.Defects[0].Kind == "缺孔",
+                    "Cross-restart history query did not restore defect metadata from JSON");
+
+                Inspection? replayedInspection = null;
+                reopened.ReplayInspected += (_, inspection) => replayedInspection = inspection;
+                reopened.SelectedResult = reloadedNg;
+                Check(reopened.Image is not null && replayedInspection is { Defects.Count: 1 } &&
+                    reopened.FrameInfo.Contains("[历史回看") && reopened.FrameInfo.Contains("WP-0001"),
+                    "Cross-restart historical replay did not restore image and defect overlay");
+            }
+            finally
+            {
+                reopened.Close();
+            }
 
             File.WriteAllText("verification-passed.txt",
-                "PASS: direct PLC ACK without disconnect, continuous auto-production over Modbus TCP, lot & workpiece load/unload, NG/keyword traceability filter, and historical image replay.");
+                "PASS: direct PLC ACK without disconnect, continuous auto-production over Modbus TCP, lot & workpiece load/unload, NG/keyword traceability filter, cross-restart history query and defect overlay replay.");
         }
         finally
         {
