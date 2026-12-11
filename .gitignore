@@ -1,0 +1,18 @@
+# .NET / Visual Studio build & local caches
+bin/
+obj/
+.vs/
+.dotnet/
+.nuget/
+*.user
+*.suo
+*.cache
+
+# Local temp & verification outputs
+tmp/
+.freecad-tmp/
+verification-passed.txt
+verification-error.txt
+
+# Packaged distribution archive
+/MotionVision.zip

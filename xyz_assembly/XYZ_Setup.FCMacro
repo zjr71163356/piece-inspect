@@ -1,0 +1,344 @@
+"""Build the XYZ vision station from the IAI ZIP files in the project folder.
+
+FreeCAD: execute this macro, then edit the Axis positions object's properties.
+Python: python XYZ_Setup.FCMacro --step XYZ_Vision_Station.step
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+import argparse
+import re
+import sys
+
+
+STROKES = (200, 150, 50)
+MIDPOINT = tuple(value / 2 for value in STROKES)
+IDENTITY = ((1, 0, 0), (0, 1, 0), (0, 0, 1))
+# Rotation columns map the vendor X, Y and Z axes to the machine frame.
+AXIS_FRAMES = (
+    ((-167, 150, 420), ((-1, 0, 0), (0, -1, 0), (0, 0, 1))),
+    ((0, -142, 1), ((0, -1, 0), (0, 0, 1), (-1, 0, 0))),
+    ((0, 78, 490), ((0, 0, 1), (0, -1, 0), (1, 0, 0))),
+)
+MODELS = ('EC-S6L-200-1-(0)', 'EC-S6L-150-1-(0)', 'EC-S4L-50-1-MOT-(0)')
+REF = re.compile(r"'(?:[^']|'')*'|#(\d+)")
+RECORD = re.compile(r'^\s*#(\d+)\s*=\s*(.*?);', re.M | re.S)
+
+
+def add(a, b):
+    return tuple(x + y for x, y in zip(a, b))
+
+
+def sub(a, b):
+    return tuple(x - y for x, y in zip(a, b))
+
+
+def cross(a, b):
+    x, y, z = a
+    u, v, w = b
+    return (y*w-z*v, z*u-x*w, x*v-y*u)
+
+
+def unit(vector):
+    length = sum(value * value for value in vector) ** 0.5
+    return tuple(value / length for value in vector)
+
+
+def rotate(columns, vector):
+    return tuple(sum(a * b for a, b in zip(row, vector)) for row in zip(*columns))
+
+
+def refs(record):
+    return [int(m[1]) for m in REF.finditer(record) if m[1]]
+
+
+def triple(record):
+    return tuple(float(value) for value in record.rsplit('(', 1)[1].rstrip(') ').split(','))
+
+
+@dataclass
+class Component:
+    name: str
+    group: str
+    origin: tuple
+    rotation: tuple = IDENTITY
+    dimensions: tuple = ()
+    records: dict = None
+    solid: int = 0
+
+
+def source_components(asset_dir):
+    sources = {}
+    for archive in asset_dir.glob('*.zip'):
+        with ZipFile(archive) as source:
+            for name in source.namelist():
+                model = Path(name).stem
+                if model in MODELS and Path(name).suffix.lower() in ('.stp', '.step'):
+                    if model in sources:
+                        raise ValueError(f'Duplicate STEP source for {model}')
+                    sources[model] = source.read(name).decode('utf-8-sig')
+    for axis, model, (origin, rotation), center in zip('XYZ', MODELS, AXIS_FRAMES, MIDPOINT):
+        if model not in sources:
+            raise FileNotFoundError(f'{model}.stp was not found in {asset_dir}')
+        records = {int(m[1]): m[2] for m in RECORD.finditer(sources[model].split('\nDATA;', 1)[-1])}
+        shapes = {}
+        for value in records.values():
+            if value.startswith('SHAPE_REPRESENTATION_RELATIONSHIP('):
+                parent, representation = refs(value)
+                if records[representation].startswith('ADVANCED_BREP_SHAPE_REPRESENTATION('):
+                    shapes[parent] = refs(records[representation])[0]
+        parts = {}
+        for value in records.values():
+            if not value.startswith('(') or 'REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(' not in value:
+                continue
+            child, _, transform = refs(value)
+            if child not in shapes:
+                continue
+            solid = shapes[child]
+            _, placement_id = refs(records[transform])
+            name = records[solid].split("'", 2)[1].lower()
+            role = next((key for key in ('body', 'slider', 'motor', 'cable') if key in name), None)
+            if role is None or role in parts:
+                raise ValueError(f'Unexpected or duplicate STEP part {name}')
+            point, normal, refdir = (triple(records[index]) for index in refs(records[placement_id]))
+            if role == 'slider':
+                point = add(point, (-center, 0, 0))
+            local_rotation = (refdir, cross(normal, refdir), normal)
+            absolute_rotation = tuple(rotate(rotation, vector) for vector in local_rotation)
+            group = axis if role == 'slider' else ('X' if axis == 'Z' else 'Base')
+            parts[role] = Component(f'{axis}_{role}', group, add(origin, rotate(rotation, point)),
+                                    absolute_rotation, records=records, solid=solid)
+        if set(parts) != ({'body', 'slider', 'motor', 'cable'} if axis == 'Z' else {'body', 'slider', 'cable'}):
+            raise ValueError(f'Unexpected STEP parts in {model}')
+        yield from parts.values()
+
+
+def layout(asset_dir):
+    components = list(source_components(asset_dir))
+    boxes = (
+        ('Bed', 'Base', (-300, -275, -15), (600, 550, 15)),
+        ('Column_left', 'Base', (-275, 150, 0), (30, 60, 460)),
+        ('Column_right', 'Base', (245, 150, 0), (30, 60, 460)),
+        ('Crossbeam', 'Base', (-275, 150, 385), (550, 30, 70)),
+        ('XZ_adapter', 'X', (-70, 78, 340), (140, 10, 160)),
+        ('Y_table', 'Y', (-90, -70, 63), (180, 140, 10)),
+        ('Sample_plate', 'Y', (-70, -50, 73), (140, 100, 5)),
+        ('Camera_bracket', 'Z', (-21, 13, 394), (42, 10, 51)),
+        ('Camera_mount', 'Z', (-21, -17, 430), (42, 30, 6)),
+        ('Camera_placeholder', 'Z', (-14.5, -14.5, 367.8), (29, 29, 62.2)),
+        ('Lens_envelope', 'Z', (-15, -15, 328), (30, 30, 39.8)),
+    )
+    return components + [Component(name, group, origin, dimensions=size) for name, group, origin, size in boxes]
+
+
+def displacement(group, positions):
+    x, y, z = sub(positions, MIDPOINT)
+    return {'Base': (0, 0, 0), 'X': (x, 0, 0), 'Y': (0, y, 0), 'Z': (x, 0, -z)}[group]
+
+
+class StepFile:
+    def __init__(self):
+        self.entities = []
+        self.context = self.add("APPLICATION_CONTEXT('managed model based 3d engineering')")
+        self.add(f"APPLICATION_PROTOCOL_DEFINITION('international standard','ap242_managed_model_based_3d_engineering',2014,#{self.context})")
+        self.product_context = self.add(f"PRODUCT_CONTEXT('',#{self.context},'mechanical')")
+        self.definition_context = self.add(f"PRODUCT_DEFINITION_CONTEXT('part definition',#{self.context},'design')")
+        mm = self.add('(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))')
+        rad = self.add('(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))')
+        sr = self.add('(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())')
+        uncertainty = self.add(f"UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#{mm},'distance_accuracy_value','')")
+        self.geometry = self.add(f"(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{uncertainty})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{mm},#{rad},#{sr})) REPRESENTATION_CONTEXT('',''))")
+        self.identity = self.frame((0, 0, 0), IDENTITY)
+
+    def add(self, value):
+        self.entities.append(value)
+        return len(self.entities)
+
+    def point(self, coordinate):
+        return self.add(f"CARTESIAN_POINT('',{tuple(float(v) for v in coordinate)})")
+
+    def direction(self, vector):
+        return self.add(f"DIRECTION('',{tuple(float(v) for v in vector)})")
+
+    def frame(self, origin, rotation):
+        return self.add(f"AXIS2_PLACEMENT_3D('',#{self.point(origin)},#{self.direction(rotation[2])},#{self.direction(rotation[0])})")
+
+    def copy_solid(self, records, root):
+        dependencies = set()
+        pending = [root]
+        while pending:
+            index = pending.pop()
+            if index not in dependencies:
+                dependencies.add(index)
+                pending.extend(refs(records[index]))
+        mapping = {index: len(self.entities) + offset for offset, index in enumerate(sorted(dependencies), 1)}
+        for index in sorted(dependencies):
+            self.add(REF.sub(lambda m: f'#{mapping[int(m[1])]}' if m[1] else m[0], records[index]))
+        return mapping[root]
+
+    def box(self, name, size):
+        x, y, z = size
+        coords = ((0, 0, 0), (x, 0, 0), (x, y, 0), (0, y, 0), (0, 0, z), (x, 0, z), (x, y, z), (0, y, z))
+        vertices = [self.add(f"VERTEX_POINT('',#{self.point(p)})") for p in coords]
+        faces = []
+        edges = {}
+        for loop in ((0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)):
+            oriented = []
+            for a, b in zip(loop, loop[1:] + loop[:1]):
+                lo, hi = sorted((a, b))
+                if (lo, hi) not in edges:
+                    direction = self.direction(unit(sub(coords[hi], coords[lo])))
+                    vector = self.add(f"VECTOR('',#{direction},1.)")
+                    line = self.add(f"LINE('',#{self.point(coords[lo])},#{vector})")
+                    edges[lo, hi] = self.add(f"EDGE_CURVE('',#{vertices[lo]},#{vertices[hi]},#{line},.T.)")
+                sense = 'T' if a == lo else 'F'
+                oriented.append(self.add(f"ORIENTED_EDGE('',*,*,#{edges[lo, hi]},.{sense}.)"))
+            edge_loop = self.add(f"EDGE_LOOP('',({reference_list(oriented)}))")
+            bound = self.add(f"FACE_OUTER_BOUND('',#{edge_loop},.T.)")
+            a, b, c = (coords[i] for i in loop[:3])
+            first = unit(sub(b, a))
+            normal = unit(cross(first, sub(c, a)))
+            frame = self.frame(a, (first, cross(normal, first), normal))
+            plane = self.add(f"PLANE('',#{frame})")
+            faces.append(self.add(f"ADVANCED_FACE('',(#{bound}),#{plane},.T.)"))
+        shell = self.add(f"CLOSED_SHELL('',({reference_list(faces)}))")
+        return self.add(f"MANIFOLD_SOLID_BREP('{name}',#{shell})")
+
+    def product(self, name, representation):
+        product = self.add(f"PRODUCT('{name}','{name}','', (#{self.product_context}))")
+        formation = self.add(f"PRODUCT_DEFINITION_FORMATION('','',#{product})")
+        definition = self.add(f"PRODUCT_DEFINITION('design','',#{formation},#{self.definition_context})")
+        shape = self.add(f"PRODUCT_DEFINITION_SHAPE('','',#{definition})")
+        self.add(f"SHAPE_DEFINITION_REPRESENTATION(#{shape},#{representation})")
+        return definition
+
+    def part(self, component):
+        solid = (self.copy_solid(component.records, component.solid) if component.records
+                 else self.box(component.name, component.dimensions))
+        rep = self.add(f"ADVANCED_BREP_SHAPE_REPRESENTATION('{component.name}',(#{self.identity},#{solid}),#{self.geometry})")
+        return self.product(component.name, rep), rep
+
+    def assembly(self, components, positions):
+        placements = [self.frame(add(p.origin, displacement(p.group, positions)), p.rotation) for p in components]
+        root_rep = self.add(f"SHAPE_REPRESENTATION('XYZ_Vision_Station',({reference_list([self.identity] + placements)}),#{self.geometry})")
+        root = self.product('XYZ_Vision_Station', root_rep)
+        for component, position in zip(components, placements):
+            part, part_rep = self.part(component)
+            occurrence = self.add(f"NEXT_ASSEMBLY_USAGE_OCCURRENCE('{component.name}','{component.name}','',#{root},#{part},$)")
+            occurrence_shape = self.add(f"PRODUCT_DEFINITION_SHAPE('','',#{occurrence})")
+            transform = self.add(f"ITEM_DEFINED_TRANSFORMATION('','',#{self.identity},#{position})")
+            relation = self.add(f"(REPRESENTATION_RELATIONSHIP('','',#{part_rep},#{root_rep}) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{transform}) SHAPE_REPRESENTATION_RELATIONSHIP())")
+            self.add(f'CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#{relation},#{occurrence_shape})')
+
+    def write(self, target):
+        name = target.name.replace("'", "''")
+        header = ("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('XYZ CAD assembly'),'2;1');\n"
+                  f"FILE_NAME('{name}','',(''),(''),'','','');\n"
+                  "FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF'));\nENDSEC;\nDATA;\n")
+        with target.open('w', encoding='ascii', newline='\n') as stream:
+            stream.write(header)
+            for index, entity in enumerate(self.entities, 1):
+                stream.write(f'#{index}={entity};\n')
+            stream.write('ENDSEC;\nEND-ISO-10303-21;\n')
+
+
+def reference_list(indices):
+    return ','.join(f'#{index}' for index in indices)
+
+
+def asset_folder():
+    macro = Path(globals().get('__file__') or 'E:/CAX/xyz_assembly/XYZ_Setup.FCMacro')
+    adjacent = macro.resolve().parent.parent / '\u8d44\u4ea7'
+    return adjacent if adjacent.is_dir() else Path('E:/CAX/\u8d44\u4ea7')
+
+
+def build_freecad():
+    import FreeCAD as App
+    import FreeCADGui as Gui
+    import Part
+
+    components = layout(asset_folder())
+    doc = App.newDocument('XYZVisionStation')
+    try:
+        axes = doc.addObject('App::FeaturePython', 'Axes')
+        axes.Label = 'Axis positions (mm)'
+        for axis, center, limit in zip('XYZ', MIDPOINT, STROKES):
+            prop = f'{axis}Position'
+            axes.addProperty('App::PropertyFloatConstraint', prop, 'Travel (mm)')
+            setattr(axes, prop, (center, 0, limit, 0.1))
+        groups = {key: doc.addObject('App::Part', name) for key, name in
+                  (('Base', 'FixedFrame'), ('X', 'XMotion'), ('Y', 'YMotion'), ('Z', 'ZMotion'))}
+        groups['X'].addObject(groups['Z'])
+        groups['X'].setExpression('Placement.Base.x', 'Axes.XPosition * 1 mm - 100 mm')
+        groups['Y'].setExpression('Placement.Base.y', 'Axes.YPosition * 1 mm - 75 mm')
+        groups['Z'].setExpression('Placement.Base.z', '25 mm - Axes.ZPosition * 1 mm')
+        features = {}
+        with TemporaryDirectory(prefix='cax_xyz_') as temporary:
+            for component in components:
+                obj = doc.addObject('Part::Feature', component.name)
+                features[component.name] = obj
+                groups[component.group].addObject(obj)
+                if component.records:
+                    single = StepFile()
+                    single.part(component)
+                    path = Path(temporary) / f'{component.name}.stp'
+                    single.write(path)
+                    obj.Shape = Part.read(str(path))
+                else:
+                    obj.Shape = Part.makeBox(*component.dimensions)
+                if obj.Shape.isNull() or len(obj.Shape.Solids) != 1:
+                    raise ValueError(f'Could not import one solid for {component.name}')
+                u, v, w = (App.Vector(*column) for column in component.rotation)
+                obj.Placement = App.Placement(App.Vector(*component.origin), App.Rotation(u, v, w, 'ZXY'))
+                obj.ViewObject.ShapeColor = {'Base': (0.62, 0.65, 0.68), 'X': (0.26, 0.45, 0.69),
+                                             'Y': (0.32, 0.58, 0.57), 'Z': (0.84, 0.51, 0.24)}[component.group]
+        ray = doc.addObject('Part::Feature', 'OpticalAxis')
+        groups['Z'].addObject(ray)
+        ray.Shape = Part.makeLine(App.Vector(0, 0, 328), App.Vector(0, 0, 78))
+        ray.ViewObject.LineColor = (0.95, 0.23, 0.10)
+        doc.recompute()
+        measured = {name: obj.getGlobalPlacement().Base for name, obj in features.items()}
+        for positions in ((0, 0, 0), (200, 150, 50), (140, 48, 33)):
+            for axis, position in zip('XYZ', positions):
+                setattr(axes, f'{axis}Position', position)
+            doc.recompute()
+            for component in components:
+                actual = features[component.name].getGlobalPlacement().Base - measured[component.name]
+                expected = App.Vector(*displacement(component.group, positions))
+                if (actual - expected).Length > 1e-7:
+                    raise ValueError(f'Incorrect travel for {component.name} at {positions}')
+        for axis, position in zip('XYZ', MIDPOINT):
+            setattr(axes, f'{axis}Position', position)
+        doc.recompute()
+        Gui.activeDocument().activeView().viewAxonometric()
+        Gui.activeDocument().activeView().fitAll()
+        target = Path('E:/CAX/xyz_assembly/XYZ_Vision_Station.FCStd')
+        target.parent.mkdir(exist_ok=True)
+        if target.exists():
+            App.Console.PrintMessage('Assembly built and checked. Use Save As to preserve the existing FCStd.\n')
+        else:
+            doc.saveAs(str(target))
+            App.Console.PrintMessage(f'Assembly built and checked. Saved {target}\n')
+    except Exception:
+        App.closeDocument(doc.Name)
+        raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--step', type=Path, required=True, help='Output STEP path')
+    parser.add_argument('--positions', nargs=3, type=float, default=MIDPOINT, metavar=('X', 'Y', 'Z'))
+    args = parser.parse_args()
+    if not all(0 <= position <= stroke for position, stroke in zip(args.positions, STROKES)):
+        parser.error('Positions must be in X 0–200, Y 0–150 and Z 0–50 mm.')
+    step = StepFile()
+    step.assembly(layout(asset_folder()), args.positions)
+    step.write(args.step)
+
+
+if '--step' in sys.argv:
+    main()
+else:
+    build_freecad()
