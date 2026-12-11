@@ -47,6 +47,9 @@ public class StationViewModel : INotifyPropertyChanged
     public event Action<GrayFrame, Inspection>? ReplayInspected;
     public event Action? InspectionSequenceStarted;
     public event Action? ClearImageOverlay;
+    public event Action? WorkpieceLoading;
+    public event Action<bool?>? WorkpieceUnloading;
+    public event Action? LotReset;
     public SimulatedMotion Motion { get; } = new();
     public ObservableCollection<InspectionRow> Results { get; } = [];
     public ICollectionView ResultsView { get; }
@@ -529,6 +532,7 @@ public class StationViewModel : INotifyPropertyChanged
         Notify(nameof(LotOkCount));
         Notify(nameof(LotNgCount));
         Notify(nameof(LotSummaryText));
+        LotReset?.Invoke();
         LoadNextWorkpiece(autoIncrement: true);
         Log($"已开启新生产批次 · {LotNumber}");
     }
@@ -557,6 +561,7 @@ public class StationViewModel : INotifyPropertyChanged
         ClearImageOverlay?.Invoke();
         if (DefectIndex == 3) RollWorkpieceDefect();
         WorkpieceStage = WorkpieceStage.Loaded;
+        WorkpieceLoading?.Invoke();
         ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
         Status = $"已上料 · {ActiveBarcodeDisplay}";
         Log($"上料完成 · {LotNumber} · {ActiveBarcodeDisplay}");
@@ -565,7 +570,7 @@ public class StationViewModel : INotifyPropertyChanged
     private void RollWorkpieceDefect()
     {
         double roll = Random.Shared.NextDouble();
-        randomWorkpieceDefect = roll < 0.60 ? 0 : roll < 0.80 ? 1 : 2;
+        randomWorkpieceDefect = roll < 0.50 ? 0 : roll < 0.75 ? 1 : 2;
         randomWorkpieceHole = Random.Shared.Next(0, Vision.RecipePoints.Count);
     }
 
@@ -574,16 +579,22 @@ public class StationViewModel : INotifyPropertyChanged
 
     private void UnloadCurrentWorkpiece()
     {
-        string bin = WorkpieceStage switch
+        bool? sortPassed = WorkpieceStage switch
         {
-            WorkpieceStage.SortedOk => "OK 料盒",
-            WorkpieceStage.SortedNg => "NG 料盒",
-            _ => "人工退料"
+            WorkpieceStage.SortedOk => true,
+            WorkpieceStage.SortedNg => false,
+            _ => null
+        };
+        string bin = sortPassed switch
+        {
+            true => "OK 料盒",
+            false => "NG 料盒",
+            null => "人工退料"
         };
         string code = ActiveBarcodeDisplay;
-        InspectionSequenceStarted?.Invoke();
         ClearImageOverlay?.Invoke();
         WorkpieceStage = WorkpieceStage.Empty;
+        WorkpieceUnloading?.Invoke(sortPassed);
         Status = $"已下料 · {code} → {bin}";
         Log($"分选下料 · {LotNumber} · {code} → {bin}");
     }
@@ -619,7 +630,10 @@ public class StationViewModel : INotifyPropertyChanged
             while (!cts.IsCancellationRequested && !Motion.EmergencyStopped)
             {
                 if (WorkpieceStage != WorkpieceStage.Loaded)
+                {
                     LoadNextWorkpiece(autoIncrement: true);
+                    await Task.Delay(380, cts.Token);
+                }
 
                 if (plcSimulator is not null)
                 {
@@ -669,7 +683,7 @@ public class StationViewModel : INotifyPropertyChanged
                 if (cts.IsCancellationRequested) break;
                 UnloadCurrentWorkpiece();
                 Status = $"自动换料中 · {LotSummaryText}";
-                await Task.Delay(450, cts.Token);
+                await Task.Delay(520, cts.Token);
             }
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
@@ -760,7 +774,7 @@ public class StationViewModel : INotifyPropertyChanged
 
     private async Task<bool> Recipe(CancellationToken token, Guid? jobId = null)
     {
-        if (WorkpieceStage == WorkpieceStage.Empty)
+        if (WorkpieceStage != WorkpieceStage.Loaded)
             LoadNextWorkpiece(autoIncrement: true);
         var recipe = activeRecipe;
         WorkpieceStage = WorkpieceStage.Inspecting;

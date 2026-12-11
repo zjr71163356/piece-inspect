@@ -156,7 +156,7 @@
      <Border VerticalAlignment="Bottom" HorizontalAlignment="Left" Margin="12" Background="#D8111317" BorderBrush="#363C47" BorderThickness="1" CornerRadius="6" Padding="12,8" IsHitTestVisible="False">
       <StackPanel>
        <TextBlock Text="{Binding Coordinates}" FontFamily="Consolas" FontSize="15" Foreground="#FFFFFF"/>
-       <TextBlock Text="左键拖动旋转 · 滚轮缩放 · 红色标记为 3D 缺陷反投影" Foreground="#9CA3AF" FontSize="11" Margin="0,4,0,0"/>
+       <TextBlock Text="拖动旋转 · 滚轮缩放 · 左待料区 / 右绿 OK · 橙红 NG 3D 分选" Foreground="#9CA3AF" FontSize="11" Margin="0,4,0,0"/>
       </StackPanel>
      </Border>
     </Grid>
