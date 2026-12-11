@@ -24,8 +24,8 @@ dotnet run --project .\MotionVision\MotionVision.csproj -c Release
 
 ## 用 SQL Server 保存工件检测记录
 
-1. 在 SQL Server 2016 或更新版本上，用 SSMS 或 `sqlcmd` 执行 [Sql/CreateSchema.sql](Sql/CreateSchema.sql)。脚本创建 `MotionVision` 数据库以及 `dbo.Workpiece`、`dbo.InspectionRun` 和 `dbo.InspectionPointResult` 三张表。运行程序的 Windows 账户需要对 `Workpiece` 的 `SELECT`、`INSERT` 权限，对 `InspectionRun` 的 `SELECT`、`INSERT`、`UPDATE` 权限，以及对 `InspectionPointResult` 的 `INSERT` 权限。
-2. 参照 [Sql/Connection.example.ps1](Sql/Connection.example.ps1)，在启动程序的 PowerShell 中设置连接字符串。把服务器名称替换成证书匹配的实际主机名。需要从桌面直接启动时，可以把同名变量配置为当前用户的环境变量，然后重新启动程序。
+1. 在 SQL Server 2016 或更新版本上，用 SSMS 或 `sqlcmd` 执行 [Storage/Sql/CreateSchema.sql](Storage/Sql/CreateSchema.sql)。脚本创建 `MotionVision` 数据库以及 `dbo.Workpiece`、`dbo.InspectionRun` 和 `dbo.InspectionPointResult` 三张表。运行程序的 Windows 账户需要对 `Workpiece` 的 `SELECT`、`INSERT` 权限，对 `InspectionRun` 的 `SELECT`、`INSERT`、`UPDATE` 权限，以及对 `InspectionPointResult` 的 `INSERT` 权限。
+2. 参照 [Storage/Sql/Connection.example.ps1](Storage/Sql/Connection.example.ps1)，在启动程序的 PowerShell 中设置连接字符串。把服务器名称替换成证书匹配的实际主机名。需要从桌面直接启动时，可以把同名变量配置为当前用户的环境变量，然后重新启动程序。
 
    ```powershell
    $env:MOTIONVISION_SQL_CONNECTION_STRING = 'Server=sqlserver.example.local;Database=MotionVision;Integrated Security=True;Encrypt=True;TrustServerCertificate=False;Connect Timeout=5'
