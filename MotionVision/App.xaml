@@ -371,6 +371,13 @@
    <Setter Property="Padding" Value="8,6"/>
    <Setter Property="BorderBrush" Value="#2A2F38"/>
    <Setter Property="BorderThickness" Value="0,0,1,0"/>
+   <Setter Property="ContentTemplate">
+    <Setter.Value>
+     <DataTemplate>
+      <TextBlock Text="{Binding}" Foreground="#F3F4F6" FontWeight="SemiBold"/>
+     </DataTemplate>
+    </Setter.Value>
+   </Setter>
   </Style>
 
   <Style TargetType="DataGridRow">
