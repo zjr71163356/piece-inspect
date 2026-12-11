@@ -3,7 +3,7 @@ using Microsoft.Data.SqlClient;
 
 namespace MotionVision;
 
-internal sealed record InspectionRun(Guid RunId, string SerialNumber);
+internal sealed record InspectionRun(Guid RunId, string SerialNumber, string? LotNumber = null);
 
 internal sealed class SqlInspectionRepository(string connectionString)
 {
@@ -19,8 +19,13 @@ internal sealed class SqlInspectionRepository(string connectionString)
             WHERE SerialNumber = @SerialNumber;
             IF @WorkpieceId IS NULL
             BEGIN
-                INSERT dbo.Workpiece (SerialNumber) VALUES (@SerialNumber);
+                INSERT dbo.Workpiece (SerialNumber, LotNumber) VALUES (@SerialNumber, @LotNumber);
                 SET @WorkpieceId = CONVERT(bigint, SCOPE_IDENTITY());
+            END
+            ELSE IF @LotNumber IS NOT NULL
+            BEGIN
+                UPDATE dbo.Workpiece SET LotNumber = @LotNumber
+                WHERE WorkpieceId = @WorkpieceId AND LotNumber IS NULL;
             END;
             INSERT dbo.InspectionRun (RunId, WorkpieceId, PlcJobId, Mode, RecipeName, Status)
             VALUES (@RunId, @WorkpieceId, @PlcJobId, @Mode, @RecipeName, 'Running');
@@ -28,6 +33,7 @@ internal sealed class SqlInspectionRepository(string connectionString)
             """;
         command.Parameters.Add("@RunId", SqlDbType.UniqueIdentifier).Value = run.RunId;
         command.Parameters.Add("@SerialNumber", SqlDbType.NVarChar, 100).Value = run.SerialNumber;
+        command.Parameters.Add("@LotNumber", SqlDbType.NVarChar, 100).Value = (object?)run.LotNumber ?? DBNull.Value;
         command.Parameters.Add("@PlcJobId", SqlDbType.UniqueIdentifier).Value = (object?)plcJobId ?? DBNull.Value;
         command.Parameters.Add("@Mode", SqlDbType.VarChar, 10).Value = mode;
         command.Parameters.Add("@RecipeName", SqlDbType.NVarChar, 60).Value = (object?)recipeName ?? DBNull.Value;
@@ -79,6 +85,47 @@ internal sealed class SqlInspectionRepository(string connectionString)
             null => DBNull.Value
         };
         await ExecuteAsync(command);
+    }
+
+    public async Task<IReadOnlyList<InspectionRow>> LoadRecentPointsAsync(int limit = 100)
+    {
+        using var connection = new SqlConnection(connectionString);
+        using var command = connection.CreateCommand();
+        command.CommandTimeout = 5;
+        command.CommandText = """
+            SELECT TOP (@Limit)
+                p.CapturedAtUtc, p.PointName, p.Verdict, p.Detail, p.X, p.Y, p.Z,
+                ISNULL(w.LotNumber, N'') AS LotNumber,
+                w.SerialNumber,
+                ISNULL(r.RecipeName, r.Mode) AS RecipeName,
+                p.ImagePath
+            FROM dbo.InspectionPointResult AS p
+            JOIN dbo.InspectionRun AS r ON r.RunId = p.RunId
+            JOIN dbo.Workpiece AS w ON w.WorkpieceId = r.WorkpieceId
+            ORDER BY p.CapturedAtUtc DESC;
+            """;
+        command.Parameters.Add("@Limit", SqlDbType.Int).Value = limit;
+        await connection.OpenAsync();
+        using var reader = await command.ExecuteReaderAsync();
+        var rows = new List<InspectionRow>();
+        while (await reader.ReadAsync())
+        {
+            var localTime = DateTime.SpecifyKind(reader.GetDateTime(0), DateTimeKind.Utc).ToLocalTime();
+            rows.Add(new InspectionRow(
+                localTime.ToString("yyyy-MM-dd HH:mm:ss.fff"),
+                reader.GetString(1),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetDouble(4),
+                reader.GetDouble(5),
+                reader.GetDouble(6),
+                LotNumber: reader.GetString(7),
+                Barcode: reader.GetString(8),
+                RecipeName: reader.GetString(9),
+                TriggerKind: "历史记录",
+                ImagePath: reader.IsDBNull(10) ? null : reader.GetString(10)));
+        }
+        return rows;
     }
 
     private static async Task ExecuteAsync(SqlCommand command)

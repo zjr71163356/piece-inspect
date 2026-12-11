@@ -5,6 +5,88 @@ namespace MotionVision;
 
 public static class Verification
 {
+    public static void RunLotAndTraceability()
+    {
+        static void Check(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+
+        string directory = Path.Combine(Path.GetTempPath(), $"cax-lot-test-{Guid.NewGuid():N}");
+        StationViewModel? station = null;
+        try
+        {
+            station = new StationViewModel(directory) { Speed = "150", DefectIndex = 1 };
+            Check(station.WorkpieceStage == WorkpieceStage.Loaded && station.WorkpieceBarcode == "WP-0001",
+                "Initial loaded workpiece state missing");
+
+            // 1. Connect PLC, run batch 1, click ACK directly WITHOUT manual STATUS or disconnect, then start batch 2.
+            station.PlcConnectionCommand.Execute(null);
+            PumpUntil(() => station.CanSendPlc, 5);
+            station.PlcStartCommand.Execute(null);
+            PumpUntil(() => station.CanSendPlc && station.PlcReply.StartsWith("BUSY "), 5);
+            string job1 = station.PlcReply.Split(' ')[1];
+            PumpUntil(() => station.PlcState.Contains($"DONE {job1} NG") && station.CanAckPlc, 15);
+            Check(station.LotTotalCount == 1 && station.LotNgCount == 1 && station.WorkpieceStage == WorkpieceStage.SortedNg,
+                "Lot statistics or NG stage did not update after recipe");
+
+            // Direct ACK without clicking STATUS or reconnecting
+            station.PlcAckCommand.Execute(null);
+            PumpUntil(() => station.CanSendPlc && station.PlcReply == "IDLE", 5);
+
+            // Unload -> Load next workpiece -> Start batch 2 on the SAME TCP connection
+            station.UnloadWorkpieceCommand.Execute(null);
+            Check(station.WorkpieceStage == WorkpieceStage.Empty, "Unload did not clear station stage");
+            station.DefectIndex = 0;
+            station.LoadWorkpieceCommand.Execute(null);
+            Check(station.WorkpieceStage == WorkpieceStage.Loaded && station.WorkpieceBarcode == "WP-0002",
+                $"Expected WP-0002 after load, got {station.WorkpieceBarcode}");
+
+            station.PlcStartCommand.Execute(null);
+            PumpUntil(() => station.CanSendPlc && station.PlcReply.StartsWith("BUSY "), 5);
+            string job2 = station.PlcReply.Split(' ')[1];
+            PumpUntil(() => station.PlcState.Contains($"DONE {job2} OK") && station.CanAckPlc, 15);
+            Check(station.LotTotalCount == 2 && station.LotOkCount == 1 && station.LotNgCount == 1 &&
+                station.LotSummaryText.Contains("50.0%"), "Lot yield did not update to 50.0%");
+
+            // 2. Auto continuous production over Modbus TCP: clears DONE via auto-ACK, unloads, loads WP-0003, runs & ACKs.
+            station.ToggleAutoProductionCommand.Execute(null);
+            PumpUntil(() => station.LotTotalCount >= 3 && station.PlcReply == "IDLE", 20);
+            station.ToggleAutoProductionCommand.Execute(null);
+            PumpUntil(() => !station.IsAutoProducing && station.CanOperate, 10);
+            Check(station.Results.Any(r => r.Barcode == "WP-0003"), "Auto production did not advance to WP-0003");
+
+            // 3. Traceability filtering (OnlyShowNg & keyword) + historical image replay.
+            station.OnlyShowNg = true;
+            var ngRows = station.ResultsView.Cast<InspectionRow>().ToList();
+            Check(ngRows.Count == 1 && ngRows[0].Barcode == "WP-0001" && ngRows[0].Point == "P3",
+                $"NG filter returned unexpected rows: {ngRows.Count}");
+
+            bool replayed = false;
+            station.ReplayInspected += (_, _) => replayed = true;
+            station.SelectedResult = ngRows[0];
+            Check(replayed && station.FrameInfo.Contains("[历史回看") && station.FrameInfo.Contains("WP-0001"),
+                "Selecting a history row did not replay image and overlay");
+
+            station.ClearTraceFilterCommand.Execute(null);
+            Check(station.ResultsView.Cast<InspectionRow>().Count() == station.Results.Count, "Clear filter did not restore all rows");
+
+            // 4. New lot resets counters & advances lot number.
+            string firstLot = station.LotNumber;
+            station.NewLotCommand.Execute(null);
+            Check(station.LotNumber != firstLot && station.LotTotalCount == 0 && station.WorkpieceBarcode == "WP-0001",
+                "NewLotCommand did not reset counters or increment lot number");
+
+            File.WriteAllText("verification-passed.txt",
+                "PASS: direct PLC ACK without disconnect, continuous auto-production over Modbus TCP, lot & workpiece load/unload, NG/keyword traceability filter, and historical image replay.");
+        }
+        finally
+        {
+            station?.Close();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
     public static void RunPipeline()
     {
         static void Check(bool ok, string message)

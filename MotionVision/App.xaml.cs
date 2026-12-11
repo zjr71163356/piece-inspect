@@ -11,7 +11,8 @@ public partial class App : Application
         bool testPlc = e.Args.Contains("--self-test-plc");
         bool testTrigger = e.Args.Contains("--self-test-trigger");
         bool testPipeline = e.Args.Contains("--self-test-pipeline");
-        if (testPlc || testPylon || testTrigger || testPipeline || e.Args.Contains("--self-test"))
+        bool testLot = e.Args.Contains("--self-test-lot");
+        if (testPlc || testPylon || testTrigger || testPipeline || testLot || e.Args.Contains("--self-test"))
         {
             try
             {
@@ -19,6 +20,7 @@ public partial class App : Application
                 else if (testPylon) Verification.RunPylon();
                 else if (testTrigger) Verification.RunHardwareTrigger();
                 else if (testPipeline) Verification.RunPipeline();
+                else if (testLot) Verification.RunLotAndTraceability();
                 else Verification.Run();
                 Shutdown(0);
             }

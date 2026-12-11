@@ -63,6 +63,7 @@ public partial class MainWindow : Window
         Scene.Children.Add(new ModelVisual3D { Content = root });
         viewModel.Motion.PositionChanged += UpdateMotion;
         viewModel.Inspected += ShowInspection;
+        viewModel.ReplayInspected += ShowOverlay2D;
         viewModel.InspectionSequenceStarted += markers.Children.Clear;
         viewModel.ClearImageOverlay += Overlay.Children.Clear;
         UpdateCamera();
@@ -79,6 +80,24 @@ public partial class MainWindow : Window
     }
 
     private void ShowInspection(GrayFrame frame, Inspection inspection)
+    {
+        ShowOverlay2D(frame, inspection);
+        if (frame.ExpectedHoles is null) return;
+        foreach (var defect in inspection.Defects)
+        {
+            var point = Vision.ToWorkpiece(frame, defect.Pixel);
+            // The mark uses the acquisition pose and follows subsequent table travel.
+            var dot = new MeshGeometry3D { Positions = new Point3DCollection(new[] { new Point3D(-5,-5,79),new(5,-5,79),new(5,5,79),new(-5,5,79) }), TriangleIndices = new Int32Collection([0,1,2,0,2,3]) };
+            var material = new DiffuseMaterial(Brushes.OrangeRed);
+            var transform = new Transform3DGroup();
+            transform.Children.Add(new TranslateTransform3D(point.X,point.Y,0));
+            transform.Children.Add(transforms["YMotion"]);
+            markers.Children.Add(new GeometryModel3D(dot,material) { BackMaterial = material, Transform = transform });
+            if (markers.Children.Count > 100) markers.Children.RemoveAt(0);
+        }
+    }
+
+    private void ShowOverlay2D(GrayFrame frame, Inspection inspection)
     {
         Overlay.Children.Clear();
         foreach (var hole in inspection.Holes)
@@ -99,16 +118,6 @@ public partial class MainWindow : Window
             Canvas.SetLeft(mark,defect.Pixel.X*420/frame.Width-9);
             Canvas.SetTop(mark,defect.Pixel.Y*320/frame.Height-17);
             Overlay.Children.Add(mark);
-            if (frame.ExpectedHoles is null) continue;
-            var point = Vision.ToWorkpiece(frame,defect.Pixel);
-            // The mark uses the acquisition pose and follows subsequent table travel.
-            var dot = new MeshGeometry3D { Positions = new Point3DCollection(new[] { new Point3D(-5,-5,79),new(5,-5,79),new(5,5,79),new(-5,5,79) }), TriangleIndices = new Int32Collection([0,1,2,0,2,3]) };
-            var material = new DiffuseMaterial(Brushes.OrangeRed);
-            var transform = new Transform3DGroup();
-            transform.Children.Add(new TranslateTransform3D(point.X,point.Y,0));
-            transform.Children.Add(transforms["YMotion"]);
-            markers.Children.Add(new GeometryModel3D(dot,material) { BackMaterial = material, Transform = transform });
-            if (markers.Children.Count > 100) markers.Children.RemoveAt(0);
         }
     }
 

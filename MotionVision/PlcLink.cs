@@ -15,6 +15,8 @@ internal sealed class PlcLink(Func<bool> ready, Func<Guid, Task<string>> execute
     public bool DropNextRegisterReply { get; set; }
     public string State => job is null ? "IDLE" : outcome is null ? $"BUSY {job}" : $"DONE {job} {outcome}";
     public string Summary => job is null ? "IDLE" : outcome is null ? "BUSY" : $"DONE · {outcome}";
+    public Guid? PendingDoneJob => outcome is not null ? job : null;
+    public string? PendingOutcome => outcome;
 
     public void Listen(bool legacy)
     {

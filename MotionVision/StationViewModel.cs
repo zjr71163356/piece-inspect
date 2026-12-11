@@ -1,11 +1,13 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Threading.Channels;
+using System.Windows.Data;
 using System.Windows.Input;
 using System.Windows.Media.Imaging;
 using Microsoft.Win32;
@@ -19,23 +21,122 @@ public sealed class ActionCommand(Action execute, Func<bool>? allowed = null) : 
     public event EventHandler? CanExecuteChanged { add => CommandManager.RequerySuggested += value; remove => CommandManager.RequerySuggested -= value; }
 }
 
-public record InspectionRow(string Time, string Point, string Result, string Detail, double X, double Y, double Z);
+public enum WorkpieceStage
+{
+    Empty = 0,
+    Loaded = 1,
+    Inspecting = 2,
+    SortedOk = 3,
+    SortedNg = 4
+}
+
+public record InspectionRow(
+    string Time,
+    string Point,
+    string Result,
+    string Detail,
+    double X,
+    double Y,
+    double Z,
+    string LotNumber = "",
+    string Barcode = "",
+    string RecipeName = "",
+    string TriggerKind = "",
+    string? ImagePath = null,
+    string? JsonPath = null,
+    GrayFrame? CapturedFrame = null,
+    Inspection? CapturedInspection = null);
 
 public class StationViewModel : INotifyPropertyChanged
 {
     public event PropertyChangedEventHandler? PropertyChanged;
     public event Action<GrayFrame, Inspection>? Inspected;
+    public event Action<GrayFrame, Inspection>? ReplayInspected;
     public event Action? InspectionSequenceStarted;
     public event Action? ClearImageOverlay;
     public SimulatedMotion Motion { get; } = new();
     public ObservableCollection<InspectionRow> Results { get; } = [];
+    public ICollectionView ResultsView { get; }
     public ObservableCollection<string> Messages { get; } = [];
     public string TargetX { get; set; } = "100";
     public string TargetY { get; set; } = "75";
     public string TargetZ { get; set; } = "25";
     public string Speed { get; set; } = "80";
     public string JogStep { get; set; } = "5";
-    public string WorkpieceBarcode { get; set; } = "";
+    private int lotSequence = 1;
+    private int workpieceSequence = 1;
+    private string lotNumber = $"LOT-{DateTime.Now:yyyyMMdd}-01";
+    private string workpieceBarcode = "WP-0001";
+    private string lastAutoBarcode = "WP-0001";
+    private WorkpieceStage workpieceStage = WorkpieceStage.Loaded;
+    private int lotTotalCount;
+    private int lotOkCount;
+    private int lotNgCount;
+    private CancellationTokenSource? autoProductionCts;
+    private string traceFilterText = "";
+    private bool onlyShowNg;
+    private InspectionRow? selectedResult;
+
+    public string LotNumber
+    {
+        get => lotNumber;
+        set { lotNumber = value; Notify(); Notify(nameof(LotSummaryText)); }
+    }
+    public string WorkpieceBarcode
+    {
+        get => workpieceBarcode;
+        set { workpieceBarcode = value; Notify(); Notify(nameof(WorkpieceStageText)); }
+    }
+    public WorkpieceStage WorkpieceStage
+    {
+        get => workpieceStage;
+        private set
+        {
+            if (workpieceStage == value) return;
+            workpieceStage = value;
+            Notify();
+            Notify(nameof(WorkpieceStageText));
+            CommandManager.InvalidateRequerySuggested();
+        }
+    }
+    public string WorkpieceStageText => WorkpieceStage switch
+    {
+        WorkpieceStage.Empty => "工位：空载（请上料）",
+        WorkpieceStage.Loaded => $"工位：已上料 · {ActiveBarcodeDisplay}",
+        WorkpieceStage.Inspecting => $"工位：检测中 · {ActiveBarcodeDisplay}",
+        WorkpieceStage.SortedOk => $"工位：OK 待下料 · {ActiveBarcodeDisplay}",
+        WorkpieceStage.SortedNg => $"工位：NG 待下料 · {ActiveBarcodeDisplay}",
+        _ => "工位：就绪"
+    };
+    private string ActiveBarcodeDisplay => string.IsNullOrWhiteSpace(WorkpieceBarcode) ? "未赋码" : WorkpieceBarcode.Trim();
+    public int LotTotalCount => lotTotalCount;
+    public int LotOkCount => lotOkCount;
+    public int LotNgCount => lotNgCount;
+    public string LotSummaryText => lotTotalCount == 0
+        ? $"{LotNumber} · 已检 0 件 · 良率 —"
+        : $"{LotNumber} · 已检 {lotTotalCount} 件 · OK {lotOkCount} · NG {lotNgCount} · 良率 {(double)lotOkCount * 100 / lotTotalCount:F1}%";
+    public bool IsAutoProducing => autoProductionCts is not null;
+    public string AutoProductionButton => IsAutoProducing ? "停止自动生产" : "自动连续生产";
+    public string TraceFilterText
+    {
+        get => traceFilterText;
+        set { traceFilterText = value; Notify(); ResultsView.Refresh(); }
+    }
+    public bool OnlyShowNg
+    {
+        get => onlyShowNg;
+        set { onlyShowNg = value; Notify(); ResultsView.Refresh(); }
+    }
+    public InspectionRow? SelectedResult
+    {
+        get => selectedResult;
+        set
+        {
+            selectedResult = value;
+            Notify();
+            if (value is not null && !busy) ReplaySelectedResult(value);
+        }
+    }
     public string SqlStorageStatus => sqlRepository is null ? "保存位置：本地文件" : "保存位置：SQL Server 和本地文件";
     public int DefectIndex { get; set; }
     private bool usePylon;
@@ -151,9 +252,17 @@ public class StationViewModel : INotifyPropertyChanged
     internal int PlcPort => plc.Port;
     public string PlcState => plc.Port == 0 ? "PLC 模拟器未启动" : $"{PlcProtocol} 127.0.0.1:{plc.Port} · {plc.State}";
     public string PlcSummary => plc.Port == 0 ? "等待连接" : $"{plc.Summary} · {PlcProtocol} {plc.Port}";
+    public string PlcNextStepHint => plcSimulator is null
+        ? "点「连接模拟 PLC」建立 Modbus TCP 长连接"
+        : plc.PendingDoneJob.HasValue
+            ? "本批已完成：点「ACK 确认」释放工位即可 START 下一批（无需断线）"
+            : plc.State.StartsWith("BUSY ", StringComparison.Ordinal)
+                ? "批次执行中，等待完成..."
+                : "工位空闲：可点「START 新批次」或开启「自动连续生产」";
     public string PlcReply { get => plcReply; private set { plcReply = value; Notify(); } }
     public string PlcConnectionButton => plcSimulator is null ? "连接模拟 PLC" : "模拟断线";
     public bool CanSendPlc => plcSimulator is not null && !plcExchangeInProgress;
+    public bool CanAckPlc => CanSendPlc && (pendingPlcAck.HasValue || plc.PendingDoneJob.HasValue);
     public string Status { get => status; private set { status = value; Notify(); } }
     public BitmapSource? Image { get => image; private set { image = value; Notify(); } }
     public string FrameInfo { get => frameInfo; private set { frameInfo = value; Notify(); } }
@@ -175,6 +284,12 @@ public class StationViewModel : INotifyPropertyChanged
     public ICommand PlcRepeatCommand { get; }
     public ICommand PlcStatusCommand { get; }
     public ICommand PlcAckCommand { get; }
+    public ICommand NewLotCommand { get; }
+    public ICommand LoadWorkpieceCommand { get; }
+    public ICommand UnloadWorkpieceCommand { get; }
+    public ICommand ToggleAutoProductionCommand { get; }
+    public ICommand ClearTraceFilterCommand { get; }
+    public ICommand OpenCaptureDirectoryCommand { get; }
     public ICommand CaptureCommand { get; }
     public ICommand ToggleHardwareArmCommand { get; }
     public ICommand EmitHardwarePulseCommand { get; }
@@ -195,6 +310,8 @@ public class StationViewModel : INotifyPropertyChanged
         if (!string.IsNullOrWhiteSpace(sqlConnectionString)) sqlRepository = new SqlInspectionRepository(sqlConnectionString);
         this.captureDirectory = captureDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CAX","MotionVision","captures");
         this.recipePath = recipePath ?? Path.Combine(captureDirectory ?? Path.GetDirectoryName(this.captureDirectory)!, "recipe.json");
+        ResultsView = CollectionViewSource.GetDefaultView(Results);
+        ResultsView.Filter = FilterResultRow;
         pipeline = new InspectionPipeline(
             this.captureDirectory,
             sqlRepository,
@@ -210,6 +327,8 @@ public class StationViewModel : INotifyPropertyChanged
             Log(message);
             Notify(nameof(PlcState));
             Notify(nameof(PlcSummary));
+            Notify(nameof(PlcNextStepHint));
+            Notify(nameof(CanAckPlc));
             Notify(nameof(DropNextPlcRead));
             CommandManager.InvalidateRequerySuggested();
         });
@@ -223,7 +342,13 @@ public class StationViewModel : INotifyPropertyChanged
         }, () => CanSendPlc);
         PlcRepeatCommand = new ActionCommand(async () => await ExchangePlc($"START {lastPlcStart:D}"), () => CanSendPlc && lastPlcStart.HasValue);
         PlcStatusCommand = new ActionCommand(async () => await ExchangePlc("STATUS"), () => CanSendPlc);
-        PlcAckCommand = new ActionCommand(async () => await ExchangePlc($"ACK {pendingPlcAck:D}"), () => CanSendPlc && pendingPlcAck.HasValue);
+        PlcAckCommand = new ActionCommand(async () => await AckPlcAsync(), () => CanAckPlc);
+        NewLotCommand = new ActionCommand(StartNewLot, () => CanOperate && !IsAutoProducing);
+        LoadWorkpieceCommand = new ActionCommand(() => LoadNextWorkpiece(autoIncrement: true), () => CanOperate && !IsAutoProducing);
+        UnloadWorkpieceCommand = new ActionCommand(UnloadCurrentWorkpiece, () => CanOperate && !IsAutoProducing && WorkpieceStage != WorkpieceStage.Empty);
+        ToggleAutoProductionCommand = new ActionCommand(async () => await ToggleAutoProductionAsync(), () => IsAutoProducing || CanOperate);
+        ClearTraceFilterCommand = new ActionCommand(() => { TraceFilterText = ""; OnlyShowNg = false; });
+        OpenCaptureDirectoryCommand = new ActionCommand(OpenCaptureDirectory);
         MoveCommand = new ActionCommand(() => Run(async token => await Motion.MoveAsync(ParseTarget(), Parse(Speed,1,150),token)), () => CanOperate);
         HomeCommand = new ActionCommand(() => Run(async token =>
         {
@@ -256,6 +381,7 @@ public class StationViewModel : INotifyPropertyChanged
         JogCommands = Enumerable.Range(0,6).Select(index => (ICommand)new ActionCommand(() => Run(token => Jog(index,token)), () => CanOperate)).ToArray();
         Motion.PositionChanged += _ => Notify(nameof(Coordinates));
         ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
+        if (sqlRepository is not null) _ = LoadSqlHistoryAsync();
     }
 
     private async void Run(Func<CancellationToken,Task> action) => await RunOperation(action);
@@ -352,15 +478,193 @@ public class StationViewModel : INotifyPropertyChanged
     {
         Notify(nameof(PlcConnectionButton));
         Notify(nameof(CanSendPlc));
+        Notify(nameof(CanAckPlc));
+        Notify(nameof(PlcNextStepHint));
         Notify(nameof(CanSelectPlcProtocol));
         Notify(nameof(CanSimulatePlcTimeout));
         CommandManager.InvalidateRequerySuggested();
+    }
+
+    private async Task<string?> AckPlcAsync()
+    {
+        if (!CanAckPlc) return null;
+        if (!pendingPlcAck.HasValue)
+        {
+            var statusReply = await ExchangePlc("STATUS");
+            if (statusReply is null || !pendingPlcAck.HasValue) return statusReply;
+        }
+        return await ExchangePlc($"ACK {pendingPlcAck:D}");
+    }
+
+    private void StartNewLot()
+    {
+        lotSequence++;
+        lotTotalCount = 0;
+        lotOkCount = 0;
+        lotNgCount = 0;
+        workpieceSequence = 0;
+        LotNumber = $"LOT-{DateTime.Now:yyyyMMdd}-{lotSequence:D2}";
+        Notify(nameof(LotTotalCount));
+        Notify(nameof(LotOkCount));
+        Notify(nameof(LotNgCount));
+        Notify(nameof(LotSummaryText));
+        LoadNextWorkpiece(autoIncrement: true);
+        Log($"已开启新生产批次 · {LotNumber}");
+    }
+
+    private void LoadNextWorkpiece(bool autoIncrement)
+    {
+        if (autoIncrement)
+        {
+            bool shouldAdvance = string.IsNullOrWhiteSpace(WorkpieceBarcode) ||
+                                 string.Equals(WorkpieceBarcode.Trim(), lastAutoBarcode, StringComparison.OrdinalIgnoreCase) ||
+                                 WorkpieceStage is WorkpieceStage.SortedOk or WorkpieceStage.SortedNg or WorkpieceStage.Empty;
+            if (shouldAdvance)
+            {
+                workpieceSequence++;
+                lastAutoBarcode = $"WP-{workpieceSequence:D4}";
+                WorkpieceBarcode = lastAutoBarcode;
+            }
+        }
+        else if (string.IsNullOrWhiteSpace(WorkpieceBarcode))
+        {
+            workpieceSequence = Math.Max(1, workpieceSequence);
+            lastAutoBarcode = $"WP-{workpieceSequence:D4}";
+            WorkpieceBarcode = lastAutoBarcode;
+        }
+        InspectionSequenceStarted?.Invoke();
+        ClearImageOverlay?.Invoke();
+        WorkpieceStage = WorkpieceStage.Loaded;
+        ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
+        Status = $"已上料 · {ActiveBarcodeDisplay}";
+        Log($"上料完成 · {LotNumber} · {ActiveBarcodeDisplay}");
+    }
+
+    private void UnloadCurrentWorkpiece()
+    {
+        string bin = WorkpieceStage switch
+        {
+            WorkpieceStage.SortedOk => "OK 料盒",
+            WorkpieceStage.SortedNg => "NG 料盒",
+            _ => "人工退料"
+        };
+        string code = ActiveBarcodeDisplay;
+        InspectionSequenceStarted?.Invoke();
+        ClearImageOverlay?.Invoke();
+        WorkpieceStage = WorkpieceStage.Empty;
+        Status = $"已下料 · {code} → {bin}";
+        Log($"分选下料 · {LotNumber} · {code} → {bin}");
+    }
+
+    private void RecordWorkpieceVerdict(bool passed)
+    {
+        lotTotalCount++;
+        if (passed) lotOkCount++;
+        else lotNgCount++;
+        WorkpieceStage = passed ? WorkpieceStage.SortedOk : WorkpieceStage.SortedNg;
+        Notify(nameof(LotTotalCount));
+        Notify(nameof(LotOkCount));
+        Notify(nameof(LotNgCount));
+        Notify(nameof(LotSummaryText));
+    }
+
+    private async Task ToggleAutoProductionAsync()
+    {
+        if (IsAutoProducing)
+        {
+            StopAutoProduction();
+            Status = "自动连续生产已停止";
+            return;
+        }
+        if (!CanOperate) return;
+
+        var cts = new CancellationTokenSource();
+        autoProductionCts = cts;
+        RefreshCommandState();
+        Log($"开始自动连续生产 · 批次 {LotNumber}");
+        try
+        {
+            while (!cts.IsCancellationRequested && !Motion.EmergencyStopped)
+            {
+                if (WorkpieceStage != WorkpieceStage.Loaded)
+                    LoadNextWorkpiece(autoIncrement: true);
+
+                if (plcSimulator is not null)
+                {
+                    if (plc.PendingDoneJob.HasValue || pendingPlcAck.HasValue)
+                    {
+                        var cleared = await AckPlcAsync();
+                        if (cleared != "IDLE")
+                        {
+                            Log($"自动生产暂停：无法确认上一批次（{cleared ?? "通信失败"}）");
+                            break;
+                        }
+                    }
+
+                    var id = Guid.NewGuid();
+                    var reply = await ExchangePlc($"START {id:D}");
+                    if (reply is null || (!reply.StartsWith("BUSY ") && !reply.StartsWith("DONE ")))
+                    {
+                        Log($"自动生产暂停：PLC 拒绝启动（{reply ?? "通信超时"}）");
+                        break;
+                    }
+                    lastPlcStart = id;
+                    CommandManager.InvalidateRequerySuggested();
+
+                    while (!cts.IsCancellationRequested && plcSimulator is not null && plc.PendingDoneJob != id)
+                        await Task.Delay(50, cts.Token);
+                    if (cts.IsCancellationRequested || plcSimulator is null) break;
+
+                    var outcome = plc.PendingOutcome;
+                    var ackReply = await AckPlcAsync();
+                    if (ackReply != "IDLE")
+                    {
+                        Log($"自动生产暂停：PLC ACK 异常（{ackReply ?? "通信失败"}）");
+                        break;
+                    }
+                    if (outcome is not ("OK" or "NG"))
+                    {
+                        Log($"自动生产暂停：批次结果异常（{outcome}）");
+                        break;
+                    }
+                }
+                else
+                {
+                    string runStatus = await RunOperation(async token => { await Recipe(token); });
+                    if (runStatus != "COMPLETE") break;
+                }
+
+                if (cts.IsCancellationRequested) break;
+                UnloadCurrentWorkpiece();
+                Status = $"自动换料中 · {LotSummaryText}";
+                await Task.Delay(450, cts.Token);
+            }
+        }
+        catch (OperationCanceledException) when (cts.IsCancellationRequested) { }
+        finally
+        {
+            if (ReferenceEquals(autoProductionCts, cts))
+            {
+                autoProductionCts = null;
+                cts.Dispose();
+                RefreshCommandState();
+                Log($"自动连续生产结束 · {LotSummaryText}");
+            }
+        }
+    }
+
+    private void StopAutoProduction()
+    {
+        if (autoProductionCts is null) return;
+        autoProductionCts.Cancel();
+        RefreshCommandState();
     }
 
     public void Close()
     {
         if (closed) return;
         closed = true;
+        StopAutoProduction();
         DisarmStandbyHardware();
         Stop(false);
         DisconnectPlc("已关闭");
@@ -387,9 +691,11 @@ public class StationViewModel : INotifyPropertyChanged
 
     public void Stop(bool emergency)
     {
+        StopAutoProduction();
         if (emergency) DisarmStandbyHardware();
         Motion.Stop(emergency);
         operation?.Cancel();
+        if (WorkpieceStage == WorkpieceStage.Inspecting) WorkpieceStage = WorkpieceStage.Loaded;
         Status = emergency ? "模拟急停已锁定" : "已停止";
         RefreshCommandState();
     }
@@ -404,6 +710,11 @@ public class StationViewModel : INotifyPropertyChanged
         Notify(nameof(IsHardwareArmed));
         Notify(nameof(HardwareArmButton));
         Notify(nameof(TriggerStatusText));
+        Notify(nameof(IsAutoProducing));
+        Notify(nameof(AutoProductionButton));
+        Notify(nameof(WorkpieceStageText));
+        Notify(nameof(CanAckPlc));
+        Notify(nameof(PlcNextStepHint));
         CommandManager.InvalidateRequerySuggested();
     }
 
@@ -417,10 +728,23 @@ public class StationViewModel : INotifyPropertyChanged
 
     private async Task<bool> Recipe(CancellationToken token, Guid? jobId = null)
     {
+        if (WorkpieceStage == WorkpieceStage.Empty)
+            LoadNextWorkpiece(autoIncrement: true);
         var recipe = activeRecipe;
-        bool? passed = await RunInspection("Recipe", recipe.Name, jobId, token,
-            run => InspectRecipe(recipe, token, jobId, run));
-        return passed ?? throw new InvalidOperationException("视野内无完整目标孔，请检查日志中的点位并调整配方。");
+        WorkpieceStage = WorkpieceStage.Inspecting;
+        try
+        {
+            bool? passed = await RunInspection("Recipe", recipe.Name, jobId, token,
+                run => InspectRecipe(recipe, token, jobId, run));
+            bool finalPassed = passed ?? throw new InvalidOperationException("视野内无完整目标孔，请检查日志中的点位并调整配方。");
+            RecordWorkpieceVerdict(finalPassed);
+            return finalPassed;
+        }
+        catch
+        {
+            if (WorkpieceStage == WorkpieceStage.Inspecting) WorkpieceStage = WorkpieceStage.Loaded;
+            throw;
+        }
     }
 
     private async Task<bool?> RunInspection(string mode, string? recipeName, Guid? plcJobId,
@@ -432,7 +756,8 @@ public class StationViewModel : INotifyPropertyChanged
         if (barcode.Length is < 1 or > 100)
             throw new InvalidOperationException("请输入 1–100 个字符的工件条码，再启动检测。");
 
-        var run = new InspectionRun(Guid.NewGuid(), barcode);
+        string? lot = string.IsNullOrWhiteSpace(LotNumber) ? null : LotNumber.Trim();
+        var run = new InspectionRun(Guid.NewGuid(), barcode, lot);
         try { await sqlRepository.StartRunAsync(run, mode, recipeName, plcJobId); }
         catch (Exception error)
         {
@@ -799,7 +1124,8 @@ public class StationViewModel : INotifyPropertyChanged
 
                 // Enqueue into the async vision -> persistence pipeline and immediately move to the next point.
                 var submission = await pipeline.EnqueueAsync(
-                    frame, $"P{i + 1}", recipe, jobId, run, i + 1, ApplyInspectedOutcome, pipelineCts.Token);
+                    frame, $"P{i + 1}", recipe, jobId, run, i + 1, ApplyInspectedOutcome, pipelineCts.Token,
+                    LotNumber.Trim(), ActiveBarcodeDisplay, UpdatePersistedRow);
                 submissions.Add(submission);
                 WatchSubmission(submission);
             }
@@ -902,7 +1228,8 @@ public class StationViewModel : INotifyPropertyChanged
                     int remainingMs = Math.Max(50, recipe.TriggerTimeoutMs - (int)(DateTime.Now - expectedAt).TotalMilliseconds);
                     var frame = await ReadTriggeredFrameAsync(session, remainingMs, $"P{index + 1}", pipelineCts.Token);
                     var submission = await pipeline.EnqueueAsync(
-                        frame, $"P{index + 1}", recipe, jobId, run, index + 1, ApplyInspectedOutcome, pipelineCts.Token);
+                        frame, $"P{index + 1}", recipe, jobId, run, index + 1, ApplyInspectedOutcome, pipelineCts.Token,
+                        LotNumber.Trim(), ActiveBarcodeDisplay, UpdatePersistedRow);
                     submissions.Add(submission);
                     WatchSubmission(submission);
                 }
@@ -1037,7 +1364,9 @@ public class StationViewModel : INotifyPropertyChanged
     private async Task<bool?> Inspect(GrayFrame frame, string point, CancellationToken token,
         DetectionRecipe? recipe = null, Guid? jobId = null, InspectionRun? run = null, int pointIndex = 1)
     {
-        var submission = await pipeline.EnqueueAsync(frame, point, recipe, jobId, run, pointIndex, ApplyInspectedOutcome, token);
+        var submission = await pipeline.EnqueueAsync(
+            frame, point, recipe, jobId, run, pointIndex, ApplyInspectedOutcome, token,
+            LotNumber.Trim(), ActiveBarcodeDisplay, UpdatePersistedRow);
         bool? passed = await submission.InspectTask;
         await submission.PersistTask;
         return passed;
@@ -1054,8 +1383,88 @@ public class StationViewModel : INotifyPropertyChanged
             return;
         }
         Results.Insert(0, outcome.Row);
+        if (Results.Count > 500) Results.RemoveAt(Results.Count - 1);
         Inspected?.Invoke(outcome.Frame, outcome.Result!);
-        Log($"{outcome.PointName} {outcome.Row.Result}  {outcome.Result!.Detail} ({outcome.InspectMs:F1}ms)");
+        Log($"{outcome.Row.Barcode} {outcome.PointName} {outcome.Row.Result}  {outcome.Result!.Detail} ({outcome.InspectMs:F1}ms)");
+    }
+
+    private void UpdatePersistedRow(InspectionRow original, string? imagePath, string? jsonPath)
+    {
+        int index = Results.IndexOf(original);
+        if (index < 0) return;
+        Results[index] = original with { ImagePath = imagePath, JsonPath = jsonPath };
+    }
+
+    private bool FilterResultRow(object item)
+    {
+        if (item is not InspectionRow row) return false;
+        if (OnlyShowNg && !string.Equals(row.Result, "NG", StringComparison.OrdinalIgnoreCase))
+            return false;
+        string filter = TraceFilterText.Trim();
+        if (filter.Length == 0) return true;
+        return row.LotNumber.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || row.Barcode.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || row.Point.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || row.RecipeName.Contains(filter, StringComparison.OrdinalIgnoreCase)
+            || row.Detail.Contains(filter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private void ReplaySelectedResult(InspectionRow row)
+    {
+        try
+        {
+            if (row.CapturedFrame is not null && row.CapturedInspection is not null)
+            {
+                ShowFrame(row.CapturedFrame);
+                FrameInfo = $"[历史回看 · {row.LotNumber} / {row.Barcode} / {row.Point}] " + FrameInfo;
+                ReplayInspected?.Invoke(row.CapturedFrame, row.CapturedInspection);
+                return;
+            }
+            if (!string.IsNullOrWhiteSpace(row.ImagePath) && File.Exists(row.ImagePath))
+            {
+                var frame = Vision.Load(row.ImagePath, new Pose(row.X, row.Y, row.Z));
+                ShowFrame(frame);
+                FrameInfo = $"[历史回看 · {row.LotNumber} / {row.Barcode} / {row.Point}] " + FrameInfo;
+                ClearImageOverlay?.Invoke();
+                return;
+            }
+            Log($"历史回看不可用：{row.Barcode} {row.Point} 未找到原图文件");
+        }
+        catch (Exception error)
+        {
+            Log("历史回看失败 · " + error.Message);
+        }
+    }
+
+    private void OpenCaptureDirectory()
+    {
+        try
+        {
+            Directory.CreateDirectory(captureDirectory);
+            Process.Start(new ProcessStartInfo(captureDirectory) { UseShellExecute = true });
+        }
+        catch (Exception error)
+        {
+            Log("打开存图目录失败 · " + error.Message);
+        }
+    }
+
+    private async Task LoadSqlHistoryAsync()
+    {
+        try
+        {
+            var history = await sqlRepository!.LoadRecentPointsAsync(100);
+            if (history.Count == 0 || closed) return;
+            await RunOnUiAsync(() =>
+            {
+                foreach (var row in history) Results.Add(row);
+                Log($"已从 SQL Server 加载最近 {history.Count} 条历史检测记录");
+            });
+        }
+        catch (Exception error)
+        {
+            _ = RunOnUiAsync(() => Log("启动加载 SQL Server 历史记录失败 · " + error.Message));
+        }
     }
 
     private Task RunOnUiAsync(Action action)
@@ -1105,8 +1514,17 @@ public class StationViewModel : INotifyPropertyChanged
         try
         {
             string Escape(string s) => "\""+s.Replace("\"","\"\"")+"\"";
-            var rows = Results.Select(r => string.Join(",",new[]{r.Time,r.Point,r.Result,r.Detail,r.X.ToString("F3",CultureInfo.InvariantCulture),r.Y.ToString("F3",CultureInfo.InvariantCulture),r.Z.ToString("F3",CultureInfo.InvariantCulture)}.Select(Escape)));
-            File.WriteAllLines(dialog.FileName,new[]{"Time,Point,Result,Detail,X_mm,Y_mm,Z_mm"}.Concat(rows),new System.Text.UTF8Encoding(true));
+            var rows = Results.Select(r => string.Join(",", new[]
+            {
+                r.Time, r.LotNumber, r.Barcode, r.RecipeName, r.TriggerKind, r.Point, r.Result, r.Detail,
+                r.X.ToString("F3", CultureInfo.InvariantCulture),
+                r.Y.ToString("F3", CultureInfo.InvariantCulture),
+                r.Z.ToString("F3", CultureInfo.InvariantCulture),
+                r.ImagePath ?? ""
+            }.Select(Escape)));
+            File.WriteAllLines(dialog.FileName,
+                new[] { "Time,LotNumber,Barcode,Recipe,Trigger,Point,Result,Detail,X_mm,Y_mm,Z_mm,ImagePath" }.Concat(rows),
+                new System.Text.UTF8Encoding(true));
             Log("已导出 " + dialog.FileName);
         }
         catch (Exception error) { Log("导出失败 · " + error.Message); }

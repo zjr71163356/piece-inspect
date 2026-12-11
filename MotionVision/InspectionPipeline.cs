@@ -88,14 +88,18 @@ internal sealed class InspectionPipeline : IDisposable
         InspectionRun? run,
         int pointIndex,
         Action<InspectedOutcome> onInspected,
-        CancellationToken token)
+        CancellationToken token,
+        string lotNumber = "",
+        string barcode = "",
+        Action<InspectionRow, string?, string?>? onPersisted = null)
     {
         if (disposed) throw new ObjectDisposedException(nameof(InspectionPipeline));
         token.ThrowIfCancellationRequested();
 
         var inspectTcs = new TaskCompletionSource<bool?>(TaskCreationOptions.RunContinuationsAsynchronously);
         var persistTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var item = new InspectWorkItem(frame, pointName, recipe, jobId, run, pointIndex, onInspected, inspectTcs, persistTcs, token);
+        var item = new InspectWorkItem(frame, pointName, recipe, jobId, run, pointIndex, lotNumber, barcode,
+            onInspected, onPersisted, inspectTcs, persistTcs, token);
 
         Interlocked.Increment(ref pendingInspect);
         PublishMetrics();
@@ -151,7 +155,13 @@ internal sealed class InspectionPipeline : IDisposable
                         result?.Detail ?? unjudgedDetail,
                         item.Frame.CapturePose.X,
                         item.Frame.CapturePose.Y,
-                        item.Frame.CapturePose.Z);
+                        item.Frame.CapturePose.Z,
+                        LotNumber: item.LotNumber,
+                        Barcode: item.Barcode,
+                        RecipeName: item.Recipe?.Name ?? item.PointName,
+                        TriggerKind: item.Frame.TriggerKind,
+                        CapturedFrame: item.Frame,
+                        CapturedInspection: result);
 
                     var outcome = new InspectedOutcome(item.Frame, bitmap, item.PointName, result, row, inspectMs, unjudged);
                     await runOnUiAsync(() => item.OnInspected(outcome));
@@ -168,7 +178,7 @@ internal sealed class InspectionPipeline : IDisposable
 
                     var persistItem = new PersistWorkItem(
                         item.Frame, item.PointName, result, row, item.Recipe, item.JobId,
-                        item.Run, item.PointIndex, inspectMs, item.PersistCompleted);
+                        item.Run, item.PointIndex, item.LotNumber, item.Barcode, inspectMs, item.OnPersisted, item.PersistCompleted);
                     Interlocked.Increment(ref pendingPersist);
                     PublishMetrics();
                     await persistChannel.Writer.WriteAsync(persistItem, stopping);
@@ -239,7 +249,8 @@ internal sealed class InspectionPipeline : IDisposable
                     PixelsPerMillimeter = item.Frame.ExpectedHoles is null ? (double?)null : item.Frame.Scale,
                     WorkpieceDefects = workpieceDefects,
                     RunId = item.Run?.RunId,
-                    WorkpieceBarcode = item.Run?.SerialNumber,
+                    LotNumber = string.IsNullOrWhiteSpace(item.LotNumber) ? null : item.LotNumber,
+                    WorkpieceBarcode = string.IsNullOrWhiteSpace(item.Barcode) ? item.Run?.SerialNumber : item.Barcode,
                     PointIndex = item.PointIndex,
                     ResultId = resultId,
                     ImagePath = imagePath,
@@ -249,10 +260,12 @@ internal sealed class InspectionPipeline : IDisposable
                     InspectMs = Math.Round(item.InspectMs, 2)
                 });
 
+                string? jsonPath = null;
                 try
                 {
                     Directory.CreateDirectory(captureDirectory);
-                    await File.WriteAllTextAsync(Path.Combine(captureDirectory, id + ".json"), json);
+                    jsonPath = Path.GetFullPath(Path.Combine(captureDirectory, id + ".json"));
+                    await File.WriteAllTextAsync(jsonPath, json);
                 }
                 catch (Exception error)
                 {
@@ -270,6 +283,13 @@ internal sealed class InspectionPipeline : IDisposable
                         throw new InvalidOperationException(
                             $"SQL Server 点位保存失败 · {item.Run.RunId:D} · {item.PointName} · {error.Message}", error);
                     }
+                }
+
+                if (item.OnPersisted is not null)
+                {
+                    var capturedImagePath = imagePath;
+                    var capturedJsonPath = jsonPath;
+                    _ = runOnUiAsync(() => item.OnPersisted(item.Row, capturedImagePath, capturedJsonPath));
                 }
 
                 watch.Stop();
@@ -332,7 +352,10 @@ internal sealed class InspectionPipeline : IDisposable
         Guid? JobId,
         InspectionRun? Run,
         int PointIndex,
+        string LotNumber,
+        string Barcode,
         Action<InspectedOutcome> OnInspected,
+        Action<InspectionRow, string?, string?>? OnPersisted,
         TaskCompletionSource<bool?> InspectCompleted,
         TaskCompletionSource PersistCompleted,
         CancellationToken Token);
@@ -346,6 +369,9 @@ internal sealed class InspectionPipeline : IDisposable
         Guid? JobId,
         InspectionRun? Run,
         int PointIndex,
+        string LotNumber,
+        string Barcode,
         double InspectMs,
+        Action<InspectionRow, string?, string?>? OnPersisted,
         TaskCompletionSource PersistCompleted);
 }
