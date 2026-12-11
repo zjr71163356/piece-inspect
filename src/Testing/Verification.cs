@@ -81,6 +81,7 @@ public static class Verification
             station.NewLotCommand.Execute(null);
             Check(station.LotNumber != firstLot && station.LotTotalCount == 0 && station.WorkpieceBarcode == "WP-0001",
                 "NewLotCommand did not reset counters or increment lot number");
+            station.WorkpieceBarcode = "WP-MANUAL";
             station.TargetX = "100";
             station.TargetY = "75";
             station.TargetZ = "25";

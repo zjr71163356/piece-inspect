@@ -10,13 +10,13 @@
 
 > 展示三轴工站 CAD 三维模型（含左侧待料区、中间检视载台及红色 3D 缺陷反投影标记、右侧绿色 OK / 橙红色 NG 分选料框）、2D 缺孔异常标注与历史回看、批次良率统计、Modbus TCP PLC 握手面板及底部流水线实时遥测。
 
-![主检测与三维分选界面](docs/images/ui-main-inspection.png)
+![主检测与三维分选界面](assets/images/ui-main-inspection.png)
 
 ### 2. 配方示教、硬件触发调试与运行日志
 
 > 展示多点位示教配方参数（到位等待、孔位公差、曝光、触发超时）、Basler pylon / 硬件触发（Line1）调试面板、OK 孔位检测叠加标注以及实时运行日志。
 
-![配方示教与触发调试界面](docs/images/ui-recipe-trigger.png)
+![配方示教与触发调试界面](assets/images/ui-recipe-trigger.png)
 
 ---
 
@@ -59,8 +59,9 @@
 ## 目录结构
 
 ```text
+├── README.md                        # 项目总览与快速开始
 ├── MotionVision.sln                 # Visual Studio / dotnet 解决方案
-├── MotionVision/
+├── src/                             # 上位机核心源码（MotionVision.csproj）
 │   ├── Views/                       # MainWindow 界面与 3D 视口渲染/动画
 │   ├── ViewModels/                  # StationViewModel 状态编排与命令绑定
 │   ├── Motion/                      # 三轴运动仿真、软限位与虚拟触发脉冲总线
@@ -70,8 +71,13 @@
 │   │   └── Sql/                     # CreateSchema.sql / Connection.example.ps1
 │   ├── Testing/                     # 自动化回归与自测套件
 │   └── Assets/                      # CAD 导出的三轴工站 3D 网格（machine.json）
-├── xyz_assembly/                    # FreeCAD 原始三维装配体与导出宏
-└── docs/images/                     # README 界面截图
+├── assets/
+│   ├── images/                      # README 界面截图
+│   └── cad/                         # 机械三维源文件
+│       ├── xyz_assembly/            # FreeCAD 总装配体、STEP 与导出宏
+│       └── modules/                 # X / Y / Z 轴原始模组 CAD 压缩包
+└── docs/
+    └── guide.md                     # 详细操作手册、Modbus 寄存器表与 SQL 查询说明
 ```
 
 ---
@@ -84,19 +90,19 @@
 
 ```powershell
 dotnet build .\MotionVision.sln -c Release
-dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+dotnet run --project .\src\MotionVision.csproj -c Release
 ```
 
 默认启用模拟运动控制器与模拟相机，可直接体验三轴控制、四点配方检测、随机缺陷模拟、Modbus TCP 模拟 PLC 握手、3D 上下料分选及本地历史回看（默认存图目录：`%LOCALAPPDATA%\CAX\MotionVision\captures`）。
 
 ### 2. 启用 SQL Server 数据库追溯（可选）
 
-1. 在 SQL Server 中执行 [MotionVision/Storage/Sql/CreateSchema.sql](MotionVision/Storage/Sql/CreateSchema.sql) 创建 `MotionVision` 数据库与三张表。
-2. 参照 [MotionVision/Storage/Sql/Connection.example.ps1](MotionVision/Storage/Sql/Connection.example.ps1) 设置环境变量后启动程序：
+1. 在 SQL Server 中执行 [src/Storage/Sql/CreateSchema.sql](src/Storage/Sql/CreateSchema.sql) 创建 `MotionVision` 数据库与三张表。
+2. 参照 [src/Storage/Sql/Connection.example.ps1](src/Storage/Sql/Connection.example.ps1) 设置环境变量后启动程序：
 
 ```powershell
 $env:MOTIONVISION_SQL_CONNECTION_STRING = 'Server=localhost;Database=MotionVision;Integrated Security=True;Encrypt=True;TrustServerCertificate=True;Connect Timeout=5'
-dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+dotnet run --project .\src\MotionVision.csproj -c Release
 ```
 
 ### 3. 启用 Basler pylon 虚拟相机（可选）
@@ -105,7 +111,7 @@ dotnet run --project .\MotionVision\MotionVision.csproj -c Release
 
 ```powershell
 $env:PYLON_CAMEMU = '1'
-dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+dotnet run --project .\src\MotionVision.csproj -c Release
 ```
 
 ### 4. 运行内置自动化回归自测
@@ -113,7 +119,7 @@ dotnet run --project .\MotionVision\MotionVision.csproj -c Release
 构建后可通过命令行参数执行各项模块回归检查（退出码 `0` 表示通过，结果写入 `verification-passed.txt`）：
 
 ```powershell
-$exe = ".\MotionVision\bin\Release\net8.0-windows\MotionVision.exe"
+$exe = ".\src\bin\Release\net8.0-windows\MotionVision.exe"
 & $exe --self-test            # 视觉算法、运动控制、急停/限位与配方回归
 & $exe --self-test-plc        # Modbus TCP (FC03/FC16) 握手、幂等去重、断线中止与超时恢复
 & $exe --self-test-trigger    # 硬件触发 (Line1) 推图、待命监听与丢脉冲超时看门狗
@@ -121,4 +127,4 @@ $exe = ".\MotionVision\bin\Release\net8.0-windows\MotionVision.exe"
 & $exe --self-test-lot        # 生产批次、上下料自动生产、历史查询与缺陷标注回看
 ```
 
-更多详细操作说明、Modbus 寄存器映射表与 SQL 查询示例可查阅 [MotionVision/README.md](MotionVision/README.md)。
+更多详细操作说明、Modbus 寄存器映射表与 SQL 查询示例可查阅 [docs/guide.md](docs/guide.md)。

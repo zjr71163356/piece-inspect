@@ -14,22 +14,22 @@
 
 本版本用 WPF 的 Viewport3D 显示三维模型，用 OpenCvSharp 调用 OpenCV 的阈值分割和四连通域统计。手动拍照和四点配方按模拟控制器的反馈位姿对同一个 140 × 100 mm 虚拟孔板做平面投影。X 和 Y 改变取景位置，Z 增大时倍率增加。运动控制和标定基于仿真。
 
-从源码运行需要 Windows x64、.NET 8 SDK 和 Visual C++ 2022 Redistributable。首次构建时，NuGet 会还原 OpenCvSharp 和 Basler pylon 的 .NET SDK 包。在 `E:\CAX` 执行以下命令。
+从源码运行需要 Windows x64、.NET 8 SDK 和 Visual C++ 2022 Redistributable。首次构建时，NuGet 会还原 OpenCvSharp 和 Basler pylon 的 .NET SDK 包。在仓库根目录执行以下命令。
 
 ```powershell
-dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+dotnet run --project .\src\MotionVision.csproj -c Release
 ```
 
 界面标题和结果 JSON 会显示 OpenCV。运行 `MotionVision.exe --self-test` 可执行视觉及运动控制回归检查，退出码 0 表示成功。
 
 ## 用 SQL Server 保存工件检测记录
 
-1. 在 SQL Server 2016 或更新版本上，用 SSMS 或 `sqlcmd` 执行 [Storage/Sql/CreateSchema.sql](Storage/Sql/CreateSchema.sql)。脚本创建 `MotionVision` 数据库以及 `dbo.Workpiece`、`dbo.InspectionRun` 和 `dbo.InspectionPointResult` 三张表。运行程序的 Windows 账户需要对 `Workpiece` 的 `SELECT`、`INSERT` 权限，对 `InspectionRun` 的 `SELECT`、`INSERT`、`UPDATE` 权限，以及对 `InspectionPointResult` 的 `INSERT` 权限。
-2. 参照 [Storage/Sql/Connection.example.ps1](Storage/Sql/Connection.example.ps1)，在启动程序的 PowerShell 中设置连接字符串。把服务器名称替换成证书匹配的实际主机名。需要从桌面直接启动时，可以把同名变量配置为当前用户的环境变量，然后重新启动程序。
+1. 在 SQL Server 2016 或更新版本上，用 SSMS 或 `sqlcmd` 执行 [src/Storage/Sql/CreateSchema.sql](../src/Storage/Sql/CreateSchema.sql)。脚本创建 `MotionVision` 数据库以及 `dbo.Workpiece`、`dbo.InspectionRun` 和 `dbo.InspectionPointResult` 三张表。运行程序的 Windows 账户需要对 `Workpiece` 的 `SELECT`、`INSERT` 权限，对 `InspectionRun` 的 `SELECT`、`INSERT`、`UPDATE` 权限，以及对 `InspectionPointResult` 的 `INSERT` 权限。
+2. 参照 [src/Storage/Sql/Connection.example.ps1](../src/Storage/Sql/Connection.example.ps1)，在启动程序的 PowerShell 中设置连接字符串。把服务器名称替换成证书匹配的实际主机名。需要从桌面直接启动时，可以把同名变量配置为当前用户的环境变量，然后重新启动程序。
 
    ```powershell
    $env:MOTIONVISION_SQL_CONNECTION_STRING = 'Server=sqlserver.example.local;Database=MotionVision;Integrated Security=True;Encrypt=True;TrustServerCertificate=False;Connect Timeout=5'
-   dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+   dotnet run --project .\src\MotionVision.csproj -c Release
    ```
 
 3. 在主窗口“检测记录”上方扫码或输入工件条码，再拍照、导入图像、运行配方或从 PLC 发起检测。条码去除首尾空白后区分大小写，长度上限为 100。首次检测时自动登记工件，同条码复检时新增检测批次。型号和生产批号是可选数据库字段，可由工件主数据补充。
@@ -58,7 +58,7 @@ ORDER BY r.StartedAtUtc DESC;
 
    ```powershell
    $env:PYLON_CAMEMU = '1'
-   dotnet run --project .\MotionVision\MotionVision.csproj -c Release
+   dotnet run --project .\src\MotionVision.csproj -c Release
    ```
 
 3. 勾选 **使用 Basler pylon 虚拟相机**。手动拍照和四点配方会把当前模拟场景加载到官方虚拟相机，通过软件触发取回 Mono8 图像，再交给 OpenCV。保存的 JSON 会记录 pylon 来源与虚拟相机序列号。
