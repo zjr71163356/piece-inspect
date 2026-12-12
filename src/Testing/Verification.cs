@@ -67,7 +67,7 @@ public static class Verification
         }
 
         // 3. End-to-end StationViewModel dual-engine workflow + color PNG/JSON persistence + replay
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-pcb-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-pcb-test-{Guid.NewGuid():N}");
         StationViewModel? station = null;
         try
         {
@@ -112,7 +112,7 @@ public static class Verification
             if (!ok) throw new InvalidOperationException(message);
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-lot-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-lot-test-{Guid.NewGuid():N}");
         StationViewModel? station = null;
         try
         {
@@ -243,7 +243,7 @@ public static class Verification
             if (!ok) throw new InvalidOperationException(message);
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-pipeline-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-pipeline-test-{Guid.NewGuid():N}");
         StationViewModel? station = null;
         try
         {
@@ -335,7 +335,7 @@ public static class Verification
             if (!ok) throw new InvalidOperationException(message);
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-trigger-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-trigger-test-{Guid.NewGuid():N}");
         string path = Path.Combine(directory, "recipe.json");
         StationViewModel? station = null;
         try
@@ -435,7 +435,7 @@ public static class Verification
             if (!ok) throw new InvalidOperationException(message);
         }
 
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-plc-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-plc-test-{Guid.NewGuid():N}");
         string path = Path.Combine(directory, "recipe.json");
         var draft = new StationViewModel(directory, path) { Speed = "150" };
         StationViewModel? station = null;
@@ -561,7 +561,7 @@ public static class Verification
 
     public static void RunPylon()
     {
-        string directory = Path.Combine(Path.GetTempPath(), $"cax-pylon-test-{Guid.NewGuid():N}");
+        string directory = Path.Combine(Path.GetTempPath(), $"piece-inspection-pylon-test-{Guid.NewGuid():N}");
         try
         {
             var station = new StationViewModel(directory) { UsePylon = true, Speed = "150", DefectIndex = 1 };
@@ -622,7 +622,7 @@ public static class Verification
         Check(coordinate == new PixelPoint(0,0),"Center coordinate mapping");
         var moved = good with { CapturePose = new(142,102,25) };
         Check(Vision.ToWorkpiece(moved,new(210,160)) == new PixelPoint(42,-27),"Y coordinate sign");
-        string path = Path.Combine(Path.GetTempPath(),"cax-vision-"+Guid.NewGuid()+".png");
+        string path = Path.Combine(Path.GetTempPath(),"piece-inspection-vision-"+Guid.NewGuid()+".png");
         try
         {
             var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
@@ -667,7 +667,7 @@ public static class Verification
             try { await motion.MoveAsync(new(0,0,0),80,canceled.Token); throw new Exception("Canceled move accepted"); }
             catch (OperationCanceledException) { }
         }).GetAwaiter().GetResult();
-        var testDirectory = Path.Combine(Path.GetTempPath(),"cax-workflow-"+Guid.NewGuid());
+        var testDirectory = Path.Combine(Path.GetTempPath(),"piece-inspection-workflow-"+Guid.NewGuid());
         var station = new StationViewModel(testDirectory) { Speed = "150", DefectIndex = 1 };
         var window = new MainWindow(station);
         window.Opacity = 0;

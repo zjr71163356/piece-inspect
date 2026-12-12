@@ -421,7 +421,7 @@ public class StationViewModel : INotifyPropertyChanged
         pcbSampleIndex = 0;
         activePcbSample = ResolveSelectedPcbSample();
         if (!string.IsNullOrWhiteSpace(sqlConnectionString)) sqlRepository = new SqlInspectionRepository(sqlConnectionString);
-        this.captureDirectory = captureDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CAX","MotionVision","captures");
+        this.captureDirectory = captureDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"piece-inspection","MotionVision","captures");
         this.recipePath = recipePath ?? Path.Combine(captureDirectory ?? Path.GetDirectoryName(this.captureDirectory)!, "recipe.json");
         ResultsView = CollectionViewSource.GetDefaultView(Results);
         ResultsView.Filter = FilterResultRow;

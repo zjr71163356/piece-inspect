@@ -249,9 +249,9 @@ def reference_list(indices):
 
 
 def asset_folder():
-    macro = Path(globals().get('__file__') or 'E:/CAX/xyz_assembly/XYZ_Setup.FCMacro')
-    adjacent = macro.resolve().parent.parent / '\u8d44\u4ea7'
-    return adjacent if adjacent.is_dir() else Path('E:/CAX/\u8d44\u4ea7')
+    macro = Path(globals().get('__file__') or 'assets/cad/xyz_assembly/XYZ_Setup.FCMacro')
+    adjacent = macro.resolve().parent.parent / 'modules'
+    return adjacent if adjacent.is_dir() else Path('assets/cad/modules')
 
 
 def build_freecad():
@@ -275,7 +275,7 @@ def build_freecad():
         groups['Y'].setExpression('Placement.Base.y', 'Axes.YPosition * 1 mm - 75 mm')
         groups['Z'].setExpression('Placement.Base.z', '25 mm - Axes.ZPosition * 1 mm')
         features = {}
-        with TemporaryDirectory(prefix='cax_xyz_') as temporary:
+        with TemporaryDirectory(prefix='piece_inspection_xyz_') as temporary:
             for component in components:
                 obj = doc.addObject('Part::Feature', component.name)
                 features[component.name] = obj
@@ -314,7 +314,7 @@ def build_freecad():
         doc.recompute()
         Gui.activeDocument().activeView().viewAxonometric()
         Gui.activeDocument().activeView().fitAll()
-        target = Path('E:/CAX/xyz_assembly/XYZ_Vision_Station.FCStd')
+        target = Path(globals().get('__file__') or 'assets/cad/xyz_assembly/XYZ_Setup.FCMacro').resolve().parent / 'XYZ_Vision_Station.FCStd'
         target.parent.mkdir(exist_ok=True)
         if target.exists():
             App.Console.PrintMessage('Assembly built and checked. Use Save As to preserve the existing FCStd.\n')

@@ -1,4 +1,4 @@
-# 三轴 PCB AOI 视觉检测上位机（MotionVision）
+# piece-inspection · 三轴 PCB AOI 视觉检测上位机
 
 基于 **C# / .NET 8 / WPF** 开发的三轴光学自动检测（AOI）上位机，面向 **PKU-Market-PCB 裸板缺陷检测**（覆盖**缺孔、鼠咬、开路、短路、毛刺、余铜** 6 类工业缺陷，同时兼容标准四孔板检测模式），集成三轴运动控制仿真、**OpenCV 模板配准差分 + ONNX Runtime（YOLO26s-INT8）双视觉检测引擎**、软/硬件触发与三级异步流水线、Modbus TCP PLC 握手通信、3D 工站 PCB 上下料与 OK/NG 分选仿真，以及 SQL Server / 本地文件质量追溯体系。
 
@@ -117,7 +117,7 @@ dotnet build .\MotionVision.sln -c Release
 dotnet run --project .\src\MotionVision.csproj -c Release
 ```
 
-启动后默认进入 **PCB AOI 模式**（已内置精选 PKU-Market-PCB 样本与 `pcb_yolo26s_int8.onnx` 权重），可在右侧面板直接切换 **OpenCV 模板配准差分** 与 **ONNX (YOLO26s-INT8)** 双引擎，体验三轴分视野扫描、3D PCB 上下料分选、Modbus TCP 模拟 PLC 握手及历史回看（默认存图目录：`%LOCALAPPDATA%\CAX\MotionVision\captures`）。
+启动后默认进入 **PCB AOI 模式**（已内置精选 PKU-Market-PCB 样本与 `pcb_yolo26s_int8.onnx` 权重），可在右侧面板直接切换 **OpenCV 模板配准差分** 与 **ONNX (YOLO26s-INT8)** 双引擎，体验三轴分视野扫描、3D PCB 上下料分选、Modbus TCP 模拟 PLC 握手及历史回看（默认存图目录：`%LOCALAPPDATA%\piece-inspection\MotionVision\captures`）。
 
 ### 2. 启用 SQL Server 数据库追溯（可选）
 
