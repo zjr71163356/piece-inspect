@@ -230,8 +230,16 @@ internal sealed class InspectionPipeline : IDisposable
                     _ = runOnUiAsync(() => log("保存本地图像失败 · " + error.Message));
                 }
 
-                var workpieceDefects = item.Frame.ExpectedHoles is null ? null : item.Result?.Defects
-                    .Select(defect => new { defect.Kind, defect.Pixel, WorkpieceMm = Vision.ToWorkpiece(item.Frame, defect.Pixel) })
+                bool hasWorkpieceMapping = item.Frame.ExpectedHoles is not null || item.Frame.Engine != InspectionEngineKind.FourHoleOpenCv;
+                var workpieceDefects = !hasWorkpieceMapping ? null : item.Result?.Defects
+                    .Select(defect => new
+                    {
+                        defect.Kind,
+                        defect.Pixel,
+                        defect.Box,
+                        defect.Confidence,
+                        WorkpieceMm = Vision.ToWorkpiece(item.Frame, defect.Pixel)
+                    })
                     .ToArray();
 
                 string json = JsonSerializer.Serialize(new
@@ -242,11 +250,13 @@ internal sealed class InspectionPipeline : IDisposable
                     item.Frame.CapturedAt,
                     Result = item.Result,
                     VisionBackend = Vision.BackendName,
+                    InspectionEngine = InspectionEngineRegistry.DisplayName(item.Frame.Engine),
+                    SampleLabel = item.Frame.SampleLabel,
                     Recipe = item.Recipe?.Name,
                     JobId = item.JobId,
                     item.Frame.ExposureUs,
                     item.Frame.PositionToleranceMm,
-                    PixelsPerMillimeter = item.Frame.ExpectedHoles is null ? (double?)null : item.Frame.Scale,
+                    PixelsPerMillimeter = !hasWorkpieceMapping ? (double?)null : item.Frame.Scale,
                     WorkpieceDefects = workpieceDefects,
                     RunId = item.Run?.RunId,
                     LotNumber = string.IsNullOrWhiteSpace(item.LotNumber) ? null : item.LotNumber,

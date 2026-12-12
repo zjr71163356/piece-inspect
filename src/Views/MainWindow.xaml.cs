@@ -25,6 +25,8 @@ public partial class MainWindow : Window
     private readonly Model3DGroup okBinStack = new();
     private readonly Model3DGroup ngBinStack = new();
     private GeometryModel3D? samplePlateModel;
+    private GeometryModel3D? pcbSurfaceModel;
+    private readonly List<GeometryModel3D> infeedPlates = [];
     private bool workpieceInTransit;
     private int transferVersion;
     private readonly PerspectiveCamera camera = new();
@@ -34,7 +36,8 @@ public partial class MainWindow : Window
     public MainWindow(StationViewModel? station = null)
     {
         viewModel = station ?? new StationViewModel(null, null,
-            Environment.GetEnvironmentVariable("MOTIONVISION_SQL_CONNECTION_STRING"));
+            Environment.GetEnvironmentVariable("MOTIONVISION_SQL_CONNECTION_STRING"),
+            defaultPcbMode: true);
         InitializeComponent();
         DataContext = viewModel;
         Closed += (_, _) => viewModel.Close();
@@ -100,26 +103,95 @@ public partial class MainWindow : Window
         viewModel.WorkpieceLoading += AnimateWorkpieceLoad;
         viewModel.WorkpieceUnloading += AnimateWorkpieceUnload;
         viewModel.LotReset += ClearSortingBins;
+        viewModel.WorkpieceVisualChanged += UpdateWorkpieceAppearance;
+        UpdateWorkpieceAppearance(viewModel.IsPcbMode, PcbDataset.Samples.FirstOrDefault());
         UpdateMotion(viewModel.Motion.Position);
         UpdateCamera();
     }
 
-    private static void BuildLoadingAndSortingStations(Model3DGroup root)
+    private void BuildLoadingAndSortingStations(Model3DGroup root)
     {
         var pedestalColor = Color.FromRgb(48, 54, 64);
 
         // Left infeed buffer magazine (X = -215, Y = -20)
         root.Children.Add(CreateBoxModel(InfeedX - 70, InfeedY - 55, 0, 140, 110, 63, pedestalColor));
         root.Children.Add(CreateBoxModel(InfeedX - 80, InfeedY - 60, 63, 160, 120, 10, Color.FromRgb(76, 86, 102)));
-        // Waiting blank plates stacked on infeed tray
-        root.Children.Add(CreateBoxModel(InfeedX - 68, InfeedY - 48, 73, 136, 96, 5, Color.FromRgb(203, 213, 225)));
-        root.Children.Add(CreateBoxModel(InfeedX - 68, InfeedY - 48, 79, 136, 96, 5, Color.FromRgb(220, 228, 238)));
+        // Waiting plates stacked on infeed tray
+        var plate1 = CreateBoxModel(InfeedX - 68, InfeedY - 48, 73, 136, 96, 5, Color.FromRgb(203, 213, 225));
+        var plate2 = CreateBoxModel(InfeedX - 68, InfeedY - 48, 79, 136, 96, 5, Color.FromRgb(220, 228, 238));
+        infeedPlates.Add(plate1);
+        infeedPlates.Add(plate2);
+        root.Children.Add(plate1);
+        root.Children.Add(plate2);
 
         // Right front OK green sorting bin (X = +215, Y = -85, open on -X side)
         AddSortingBin(root, OkBinX, OkBinY, pedestalColor, Color.FromRgb(16, 185, 129), Color.FromRgb(5, 150, 105));
 
         // Right back NG orange-red reject bin (X = +215, Y = +55, open on -X side)
         AddSortingBin(root, NgBinX, NgBinY, pedestalColor, Color.FromRgb(234, 88, 12), Color.FromRgb(194, 65, 12));
+    }
+
+    private void UpdateWorkpieceAppearance(bool pcbMode, PcbSample? sample)
+    {
+        if (pcbSurfaceModel is not null)
+        {
+            workpieceGroup.Children.Remove(pcbSurfaceModel);
+            pcbSurfaceModel = null;
+        }
+
+        if (samplePlateModel is not null)
+        {
+            var bodyBrush = new SolidColorBrush(pcbMode ? Color.FromRgb(18, 92, 46) : Color.FromRgb(226, 232, 240));
+            bodyBrush.Freeze();
+            var bodyMat = new DiffuseMaterial(bodyBrush);
+            bodyMat.Freeze();
+            samplePlateModel.Material = bodyMat;
+            samplePlateModel.BackMaterial = bodyMat;
+        }
+
+        foreach (var plate in infeedPlates)
+        {
+            var brush = new SolidColorBrush(pcbMode ? Color.FromRgb(22, 112, 54) : Color.FromRgb(212, 222, 234));
+            brush.Freeze();
+            var mat = new DiffuseMaterial(brush);
+            mat.Freeze();
+            plate.Material = mat;
+            plate.BackMaterial = mat;
+        }
+
+        if (pcbMode)
+        {
+            var texture = PcbDataset.LoadBoardPreviewTexture(sample);
+            if (texture is not null)
+            {
+                var mesh = new MeshGeometry3D
+                {
+                    Positions =
+                    [
+                        new(-70, -50, 78.25),
+                        new(70, -50, 78.25),
+                        new(70, 50, 78.25),
+                        new(-70, 50, 78.25)
+                    ],
+                    TextureCoordinates =
+                    [
+                        new(0, 1),
+                        new(1, 1),
+                        new(1, 0),
+                        new(0, 0)
+                    ],
+                    TriangleIndices = [0, 1, 2, 0, 2, 3]
+                };
+                mesh.Freeze();
+                var imgBrush = new ImageBrush(texture) { Stretch = Stretch.Fill };
+                imgBrush.Freeze();
+                var mat = new DiffuseMaterial(imgBrush);
+                mat.Freeze();
+                pcbSurfaceModel = new GeometryModel3D(mesh, mat) { BackMaterial = mat };
+                if (samplePlateModel is not null && workpieceGroup.Children.Contains(samplePlateModel))
+                    workpieceGroup.Children.Insert(1, pcbSurfaceModel);
+            }
+        }
     }
 
     private static void AddSortingBin(Model3DGroup root, double centerX, double centerY, Color pedestal, Color bedColor, Color wallColor)
@@ -180,6 +252,13 @@ public partial class MainWindow : Window
         bool contains = workpieceGroup.Children.Contains(samplePlateModel);
         if (visible && !contains) workpieceGroup.Children.Insert(0, samplePlateModel);
         else if (!visible && contains) workpieceGroup.Children.Remove(samplePlateModel);
+
+        if (pcbSurfaceModel is not null)
+        {
+            bool hasSurface = workpieceGroup.Children.Contains(pcbSurfaceModel);
+            if (visible && !hasSurface) workpieceGroup.Children.Insert(Math.Min(1, workpieceGroup.Children.Count), pcbSurfaceModel);
+            else if (!visible && hasSurface) workpieceGroup.Children.Remove(pcbSurfaceModel);
+        }
     }
 
     private void AnimateWorkpieceLoad()
@@ -263,7 +342,9 @@ public partial class MainWindow : Window
         double cx = passed ? OkBinX : NgBinX;
         double cy = passed ? OkBinY : NgBinY;
         double z = 73 + stack.Children.Count * 6;
-        var color = passed ? Color.FromRgb(167, 243, 208) : Color.FromRgb(253, 186, 116);
+        var color = viewModel.IsPcbMode
+            ? (passed ? Color.FromRgb(22, 128, 61) : Color.FromRgb(154, 52, 18))
+            : (passed ? Color.FromRgb(167, 243, 208) : Color.FromRgb(253, 186, 116));
         stack.Children.Add(CreateBoxModel(cx - 68, cy - 48, z, 136, 96, 5, color));
     }
 
@@ -292,14 +373,15 @@ public partial class MainWindow : Window
     private void ShowInspection(GrayFrame frame, Inspection inspection)
     {
         ShowOverlay2D(frame, inspection);
-        if (frame.ExpectedHoles is null) return;
+        if (frame.ExpectedHoles is null && frame.Engine == InspectionEngineKind.FourHoleOpenCv) return;
         foreach (var defect in inspection.Defects)
         {
             var point = Vision.ToWorkpiece(frame, defect.Pixel);
+            if (Math.Abs(point.X) > 72 || Math.Abs(point.Y) > 52) continue;
             // Marker sits in workpieceGroup local coordinates, so it moves with the table AND glides into the NG bin.
             var dot = new MeshGeometry3D
             {
-                Positions = new Point3DCollection(new[] { new Point3D(-5, -5, 79), new(5, -5, 79), new(5, 5, 79), new(-5, 5, 79) }),
+                Positions = new Point3DCollection(new[] { new Point3D(-4.5, -4.5, 79.4), new(4.5, -4.5, 79.4), new(4.5, 4.5, 79.4), new(-4.5, 4.5, 79.4) }),
                 TriangleIndices = new Int32Collection([0, 1, 2, 0, 2, 3])
             };
             dot.Freeze();
@@ -317,36 +399,94 @@ public partial class MainWindow : Window
     private void ShowOverlay2D(GrayFrame frame, Inspection inspection)
     {
         Overlay.Children.Clear();
+        double sx = 420.0 / frame.Width;
+        double sy = 320.0 / frame.Height;
+
         foreach (var hole in inspection.Holes)
         {
             double diameter = 2 * Math.Sqrt(hole.Area / Math.PI);
-            var outline = new Ellipse { Width = diameter * 420 / frame.Width, Height = diameter * 320 / frame.Height, Stroke = Brushes.LimeGreen, StrokeThickness = 2 };
-            Canvas.SetLeft(outline, hole.X * 420 / frame.Width - outline.Width / 2);
-            Canvas.SetTop(outline, hole.Y * 320 / frame.Height - outline.Height / 2);
+            var outline = new Ellipse { Width = diameter * sx, Height = diameter * sy, Stroke = Brushes.LimeGreen, StrokeThickness = 2 };
+            Canvas.SetLeft(outline, hole.X * sx - outline.Width / 2);
+            Canvas.SetTop(outline, hole.Y * sy - outline.Height / 2);
             Overlay.Children.Add(outline);
         }
-        var label = new TextBlock
+
+        var badge = new Border
         {
-            Text = inspection.Passed ? "OK" : "NG",
-            FontSize = 25,
-            FontWeight = FontWeights.Bold,
-            Background = Brushes.Black,
-            Foreground = inspection.Passed ? Brushes.LimeGreen : Brushes.OrangeRed
+            Background = new SolidColorBrush(Color.FromArgb(220, 17, 19, 23)),
+            BorderBrush = inspection.Passed ? Brushes.LimeGreen : Brushes.OrangeRed,
+            BorderThickness = new Thickness(1.2),
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(7, 1, 7, 1),
+            Child = new TextBlock
+            {
+                Text = inspection.Passed ? "OK" : $"NG · {inspection.Defects.Count}",
+                FontSize = 18,
+                FontWeight = FontWeights.Bold,
+                Foreground = inspection.Passed ? Brushes.LimeGreen : Brushes.OrangeRed
+            }
         };
-        Canvas.SetLeft(label, 10); Canvas.SetTop(label, 10); Overlay.Children.Add(label);
+        Canvas.SetLeft(badge, 8);
+        Canvas.SetTop(badge, 8);
+        Overlay.Children.Add(badge);
+
         foreach (var defect in inspection.Defects)
         {
-            var mark = new TextBlock
+            if (defect.Box is BoundingBox box)
             {
-                Text = "×",
-                FontSize = 25,
-                FontWeight = FontWeights.Bold,
-                Foreground = Brushes.OrangeRed,
-                ToolTip = defect.Kind
-            };
-            Canvas.SetLeft(mark, defect.Pixel.X * 420 / frame.Width - 9);
-            Canvas.SetTop(mark, defect.Pixel.Y * 320 / frame.Height - 17);
-            Overlay.Children.Add(mark);
+                double left = Math.Clamp(box.X * sx, 0, 416);
+                double top = Math.Clamp(box.Y * sy, 0, 316);
+                double w = Math.Max(14, Math.Min(420 - left, box.Width * sx));
+                double h = Math.Max(14, Math.Min(320 - top, box.Height * sy));
+
+                var rect = new Rectangle
+                {
+                    Width = w,
+                    Height = h,
+                    Stroke = new SolidColorBrush(Color.FromRgb(0xFF, 0x4D, 0x2E)),
+                    StrokeThickness = 2,
+                    Fill = new SolidColorBrush(Color.FromArgb(36, 0xFF, 0x4D, 0x2E)),
+                    RadiusX = 2,
+                    RadiusY = 2
+                };
+                Canvas.SetLeft(rect, left);
+                Canvas.SetTop(rect, top);
+                Overlay.Children.Add(rect);
+
+                string tagText = defect.Confidence is double conf ? $"{defect.Kind} {conf:F2}" : defect.Kind;
+                var tag = new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(225, 0xDC, 0x26, 0x26)),
+                    CornerRadius = new CornerRadius(3),
+                    Padding = new Thickness(4, 1, 4, 1),
+                    Child = new TextBlock
+                    {
+                        Text = tagText,
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = Brushes.White
+                    }
+                };
+                double tagLeft = Math.Clamp(left, 2, 330);
+                double tagTop = top >= 20 ? top - 19 : Math.Min(298, top + h + 2);
+                Canvas.SetLeft(tag, tagLeft);
+                Canvas.SetTop(tag, tagTop);
+                Overlay.Children.Add(tag);
+            }
+            else
+            {
+                var mark = new TextBlock
+                {
+                    Text = "×",
+                    FontSize = 25,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = Brushes.OrangeRed,
+                    ToolTip = defect.Kind
+                };
+                Canvas.SetLeft(mark, defect.Pixel.X * sx - 9);
+                Canvas.SetTop(mark, defect.Pixel.Y * sy - 17);
+                Overlay.Children.Add(mark);
+            }
         }
     }
 

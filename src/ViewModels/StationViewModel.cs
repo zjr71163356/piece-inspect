@@ -50,6 +50,7 @@ public class StationViewModel : INotifyPropertyChanged
     public event Action? WorkpieceLoading;
     public event Action<bool?>? WorkpieceUnloading;
     public event Action? LotReset;
+    public event Action<bool, PcbSample?>? WorkpieceVisualChanged;
     public SimulatedMotion Motion { get; } = new();
     public ObservableCollection<InspectionRow> Results { get; } = [];
     public ICollectionView ResultsView { get; }
@@ -150,6 +151,84 @@ public class StationViewModel : INotifyPropertyChanged
     private int defectIndex;
     private int randomWorkpieceDefect;
     private int randomWorkpieceHole = 2;
+    private InspectionEngineKind engineKind;
+    private int pcbSampleIndex;
+    private PcbSample? activePcbSample;
+    private static readonly string[] PcbSampleOptionLabels =
+    [
+        "随机 PCB 产线（正常 + 6 类缺陷）",
+        "正常 PCB（无缺陷模板）",
+        "PCB · 缺孔（Missing Hole）",
+        "PCB · 鼠咬（Mouse Bite）",
+        "PCB · 开路（Open Circuit）",
+        "PCB · 短路（Short）",
+        "PCB · 毛刺（Spur）",
+        "PCB · 余铜（Spurious Copper）"
+    ];
+
+    public IReadOnlyList<string> PcbSampleOptions => PcbSampleOptionLabels;
+    public InspectionEngineKind EngineKind
+    {
+        get => engineKind;
+        set
+        {
+            if (engineKind == value) return;
+            engineKind = value;
+            if (IsPcbMode && activePcbSample is null)
+                activePcbSample = ResolveSelectedPcbSample();
+            Notify();
+            Notify(nameof(EngineModeIndex));
+            Notify(nameof(IsPcbMode));
+            Notify(nameof(IsFourHoleMode));
+            Notify(nameof(EngineStatusText));
+            Notify(nameof(VisionTitle));
+            WorkpieceVisualChanged?.Invoke(IsPcbMode, activePcbSample);
+            ClearImageOverlay?.Invoke();
+            ShowFrame(BuildPreviewScene(Motion.Position));
+            Status = $"已切换检测引擎 · {InspectionEngineRegistry.DisplayName(engineKind)}";
+            Log(Status);
+        }
+    }
+    public int EngineModeIndex
+    {
+        get => engineKind switch
+        {
+            InspectionEngineKind.PcbOpenCvTemplateDiff => 0,
+            InspectionEngineKind.PcbOnnxYolo => 1,
+            _ => 2
+        };
+        set
+        {
+            EngineKind = value switch
+            {
+                0 => InspectionEngineKind.PcbOpenCvTemplateDiff,
+                1 => InspectionEngineKind.PcbOnnxYolo,
+                _ => InspectionEngineKind.FourHoleOpenCv
+            };
+        }
+    }
+    public bool IsPcbMode => engineKind != InspectionEngineKind.FourHoleOpenCv;
+    public bool IsFourHoleMode => engineKind == InspectionEngineKind.FourHoleOpenCv;
+    public string EngineStatusText => $"引擎：{InspectionEngineRegistry.DisplayName(engineKind)}";
+    public string OnnxModelName => InspectionEngineRegistry.OnnxEngine.ModelDisplayName;
+    public int PcbSampleIndex
+    {
+        get => pcbSampleIndex;
+        set
+        {
+            int clamped = Math.Clamp(value, 0, PcbSampleOptionLabels.Length - 1);
+            if (pcbSampleIndex == clamped) return;
+            pcbSampleIndex = clamped;
+            activePcbSample = ResolveSelectedPcbSample();
+            Notify();
+            if (IsPcbMode)
+            {
+                WorkpieceVisualChanged?.Invoke(true, activePcbSample);
+                ClearImageOverlay?.Invoke();
+                ShowFrame(BuildPreviewScene(Motion.Position));
+            }
+        }
+    }
     public int DefectIndex
     {
         get => defectIndex;
@@ -288,9 +367,15 @@ public class StationViewModel : INotifyPropertyChanged
     public string Status { get => status; private set { status = value; Notify(); } }
     public BitmapSource? Image { get => image; private set { image = value; Notify(); } }
     public string FrameInfo { get => frameInfo; private set { frameInfo = value; Notify(); } }
-    public string VisionTitle => $"视觉检测 / {Vision.BackendName}";
+    public string VisionTitle => engineKind switch
+    {
+        InspectionEngineKind.PcbOpenCvTemplateDiff => "PCB AOI / OpenCV 差分",
+        InspectionEngineKind.PcbOnnxYolo => "PCB AOI / ONNX YOLO",
+        _ => $"视觉检测 / {Vision.BackendName}"
+    };
     public bool CanOperate => !busy && !Motion.EmergencyStopped;
     public string Coordinates => $"X  {Motion.Position.X,7:F2}     Y  {Motion.Position.Y,7:F2}     Z  {Motion.Position.Z,6:F2}  mm";
+    public ICommand LoadOnnxModelCommand { get; }
     public ICommand MoveCommand { get; }
     public ICommand HomeCommand { get; }
     public ICommand RecipeCommand { get; }
@@ -324,12 +409,17 @@ public class StationViewModel : INotifyPropertyChanged
     public ICommand[] JogCommands { get; }
 
     public StationViewModel(string? captureDirectory = null, string? recipePath = null)
-        : this(captureDirectory, recipePath, sqlConnectionString: null)
+        : this(captureDirectory, recipePath, sqlConnectionString: null, defaultPcbMode: false)
     {
     }
 
-    internal StationViewModel(string? captureDirectory, string? recipePath, string? sqlConnectionString)
+    internal StationViewModel(string? captureDirectory, string? recipePath, string? sqlConnectionString, bool defaultPcbMode = false)
     {
+        engineKind = defaultPcbMode && PcbDataset.IsAvailable
+            ? InspectionEngineKind.PcbOpenCvTemplateDiff
+            : InspectionEngineKind.FourHoleOpenCv;
+        pcbSampleIndex = 0;
+        activePcbSample = ResolveSelectedPcbSample();
         if (!string.IsNullOrWhiteSpace(sqlConnectionString)) sqlRepository = new SqlInspectionRepository(sqlConnectionString);
         this.captureDirectory = captureDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"CAX","MotionVision","captures");
         this.recipePath = recipePath ?? Path.Combine(captureDirectory ?? Path.GetDirectoryName(this.captureDirectory)!, "recipe.json");
@@ -398,13 +488,14 @@ public class StationViewModel : INotifyPropertyChanged
         ToggleHardwareArmCommand = new ActionCommand(async () => await ToggleHardwareArmAsync(), () => CanToggleHardwareArm);
         EmitHardwarePulseCommand = new ActionCommand(EmitHardwarePulse, () => CanEmitHardwarePulse);
         LoadCommand = new ActionCommand(LoadImage, () => CanOperate);
+        LoadOnnxModelCommand = new ActionCommand(LoadCustomOnnxModel, () => CanOperate);
         StopCommand = new ActionCommand(() => Stop(false));
         EmergencyCommand = new ActionCommand(() => Stop(true));
         ResetCommand = new ActionCommand(() => { Motion.ResetEmergency(); Status = "急停已复位"; RefreshCommandState(); }, () => !busy && Motion.EmergencyStopped);
         ExportCommand = new ActionCommand(Export, () => !busy && Results.Count > 0);
         JogCommands = Enumerable.Range(0,6).Select(index => (ICommand)new ActionCommand(() => Run(token => Jog(index,token)), () => CanOperate)).ToArray();
         Motion.PositionChanged += _ => Notify(nameof(Coordinates));
-        ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
+        ShowFrame(BuildPreviewScene(Motion.Position));
         if (sqlRepository is not null) _ = LoadHistoryAsync(keyword: null, onlyNg: false, replaceExisting: false, limit: 100);
     }
 
@@ -559,12 +650,67 @@ public class StationViewModel : INotifyPropertyChanged
         }
         InspectionSequenceStarted?.Invoke();
         ClearImageOverlay?.Invoke();
-        if (DefectIndex == 3) RollWorkpieceDefect();
+        if (IsPcbMode)
+        {
+            activePcbSample = ResolveSelectedPcbSample();
+            WorkpieceVisualChanged?.Invoke(true, activePcbSample);
+        }
+        else if (DefectIndex == 3)
+        {
+            RollWorkpieceDefect();
+        }
         WorkpieceStage = WorkpieceStage.Loaded;
         WorkpieceLoading?.Invoke();
-        ShowFrame(Vision.CaptureWorkpiece(Motion.Position, 0));
+        ShowFrame(BuildPreviewScene(Motion.Position));
         Status = $"已上料 · {ActiveBarcodeDisplay}";
-        Log($"上料完成 · {LotNumber} · {ActiveBarcodeDisplay}");
+        Log(IsPcbMode && activePcbSample is not null
+            ? $"上料完成 · {LotNumber} · {ActiveBarcodeDisplay} · {activePcbSample.DisplayName}"
+            : $"上料完成 · {LotNumber} · {ActiveBarcodeDisplay}");
+    }
+
+    private PcbSample? ResolveSelectedPcbSample()
+    {
+        if (!PcbDataset.IsAvailable) return null;
+        if (pcbSampleIndex == 0)
+        {
+            // Random production line mix: ~35% normal board, ~65% one of the 6 defect categories
+            if (Random.Shared.NextDouble() < 0.35 || PcbDataset.Samples.Count == 1)
+                return PcbDataset.Samples[0];
+            return PcbDataset.Samples[Random.Shared.Next(1, PcbDataset.Samples.Count)];
+        }
+        int idx = Math.Clamp(pcbSampleIndex - 1, 0, PcbDataset.Samples.Count - 1);
+        return PcbDataset.Samples[idx];
+    }
+
+    private GrayFrame BuildPreviewScene(Pose pose)
+    {
+        if (IsPcbMode)
+        {
+            var sample = activePcbSample ?? ResolveSelectedPcbSample();
+            if (sample is not null)
+                return PcbDataset.CapturePcbRoi(sample, pose, engineKind);
+        }
+        return Vision.CaptureWorkpiece(pose, 0);
+    }
+
+    private void LoadCustomOnnxModel()
+    {
+        var dialog = new OpenFileDialog { Filter = "ONNX 模型|*.onnx", Title = "选择 PCB 缺陷检测 ONNX 模型" };
+        if (dialog.ShowDialog() != true || !CanOperate) return;
+        try
+        {
+            InspectionEngineRegistry.OnnxEngine.LoadModel(dialog.FileName);
+            Notify(nameof(OnnxModelName));
+            Notify(nameof(EngineStatusText));
+            Notify(nameof(VisionTitle));
+            EngineKind = InspectionEngineKind.PcbOnnxYolo;
+            Log($"已加载自定义 ONNX 模型 · {dialog.FileName}");
+        }
+        catch (Exception error)
+        {
+            Status = "ONNX 模型加载失败";
+            Log("ONNX 模型加载失败 · " + error.Message);
+        }
     }
 
     private void RollWorkpieceDefect()
@@ -1033,8 +1179,18 @@ public class StationViewModel : INotifyPropertyChanged
         return true;
     }
 
-    private static GrayFrame BuildWorkpieceScene(Pose pose, int defect, int defectHole, int? targetHole, DetectionRecipe? recipe, bool pylon)
+    private GrayFrame BuildWorkpieceScene(Pose pose, int defect, int defectHole, int? targetHole, DetectionRecipe? recipe, bool pylon)
     {
+        if (IsPcbMode)
+        {
+            var sample = activePcbSample ?? ResolveSelectedPcbSample();
+            if (sample is not null)
+            {
+                double exposureUs = recipe?.ExposureUs ?? DetectionRecipe.DefaultExposureUs;
+                double toleranceMm = recipe?.ToleranceMm ?? DetectionRecipe.DefaultToleranceMm;
+                return PcbDataset.CapturePcbRoi(sample, pose, engineKind, targetHole, exposureUs, toleranceMm);
+            }
+        }
         var scene = Vision.CaptureWorkpiece(pose, defect, targetHole, defectHole);
         if (recipe is null) return scene;
         scene = scene with { PositionToleranceMm = recipe.ToleranceMm, ExposureUs = recipe.ExposureUs };
@@ -1568,7 +1724,9 @@ public class StationViewModel : INotifyPropertyChanged
     private void ShowFrame(GrayFrame frame, BitmapSource? prebuiltBitmap = null)
     {
         Image = prebuiltBitmap ?? Vision.Bitmap(frame);
-        string scale = frame.ExpectedHoles is null ? "" : $" · {frame.Scale:F2} px/mm";
+        bool showScale = frame.ExpectedHoles is not null || frame.Engine != InspectionEngineKind.FourHoleOpenCv;
+        double displayScale = frame.Scale * (frame.Width / 420.0);
+        string scale = !showScale ? "" : $" · {displayScale:F2} px/mm";
         string trigger = frame.TriggerSequence is long seq
             ? $" · {frame.TriggerKind} #{seq}{(frame.TriggerLatencyMs is double ms ? $" ({ms:F1}ms)" : "")}"
             : $" · {frame.TriggerKind}";
@@ -1597,7 +1755,11 @@ public class StationViewModel : INotifyPropertyChanged
 
     private void LoadImage()
     {
-        var dialog = new OpenFileDialog { Filter = "图像|*.png;*.bmp;*.jpg;*.jpeg;*.tif;*.tiff", Title = "导入标准四孔板图像" };
+        var dialog = new OpenFileDialog
+        {
+            Filter = "图像|*.png;*.bmp;*.jpg;*.jpeg;*.tif;*.tiff",
+            Title = IsPcbMode ? "导入 PCB 检测图像" : "导入标准四孔板图像"
+        };
         if (dialog.ShowDialog() == true)
             Run(async token =>
             {
@@ -1605,6 +1767,13 @@ public class StationViewModel : INotifyPropertyChanged
                 {
                     var pose = Motion.Position;
                     var frame = await Task.Run(() => Vision.Load(dialog.FileName, pose), token);
+                    if (IsPcbMode)
+                    {
+                        var importEngine = engineKind == InspectionEngineKind.PcbOpenCvTemplateDiff && InspectionEngineRegistry.OnnxEngine.IsModelAvailable
+                            ? InspectionEngineKind.PcbOnnxYolo
+                            : engineKind;
+                        frame = frame with { Engine = importEngine };
+                    }
                     return await Inspect(frame, "导入", token, run: run);
                 });
                 if (passed.HasValue) RecordWorkpieceVerdict(passed.Value);

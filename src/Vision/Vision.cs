@@ -6,13 +6,24 @@ using OpenCvSharp;
 
 namespace MotionVision;
 
+public enum InspectionEngineKind
+{
+    FourHoleOpenCv = 0,
+    PcbOpenCvTemplateDiff = 1,
+    PcbOnnxYolo = 2
+}
+
 public record PixelPoint(double X, double Y);
+public record BoundingBox(double X, double Y, double Width, double Height);
 public record GrayFrame(int Width, int Height, byte[] Pixels, Pose CapturePose, string Source, DateTime CapturedAt,
     PixelPoint[]? ExpectedHoles = null, double Scale = Vision.PixelsPerMillimeter,
     double PositionToleranceMm = DetectionRecipe.DefaultToleranceMm, double? ExposureUs = null,
-    string TriggerKind = "软触发", long? TriggerSequence = null, double? TriggerLatencyMs = null);
+    string TriggerKind = "软触发", long? TriggerSequence = null, double? TriggerLatencyMs = null,
+    byte[]? BgrPixels = null, byte[]? TemplateBgrPixels = null,
+    InspectionEngineKind Engine = InspectionEngineKind.FourHoleOpenCv,
+    string? SampleLabel = null);
 public record Hole(double X, double Y, int Area);
-public record Defect(string Kind, PixelPoint Pixel);
+public record Defect(string Kind, PixelPoint Pixel, BoundingBox? Box = null, double? Confidence = null);
 public record Inspection(bool Passed, string Detail, IReadOnlyList<Hole> Holes, IReadOnlyList<Defect> Defects);
 
 public static class Vision
@@ -66,22 +77,40 @@ public static class Vision
         using var stream = File.OpenRead(path);
         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         var source = decoder.Frames[0];
-        if ((long)source.PixelWidth*source.PixelHeight > 8_000_000) throw new InvalidDataException("请选择不超过 800 万像素的图片。");
+        if ((long)source.PixelWidth * source.PixelHeight > 8_000_000) throw new InvalidDataException("请选择不超过 800 万像素的图片。");
         var gray = new FormatConvertedBitmap(source, PixelFormats.Gray8, null, 0);
-        byte[] pixels = new byte[gray.PixelWidth*gray.PixelHeight];
+        byte[] pixels = new byte[gray.PixelWidth * gray.PixelHeight];
         gray.CopyPixels(pixels, gray.PixelWidth, 0);
-        return new(gray.PixelWidth, gray.PixelHeight, pixels, pose, Path.GetFileName(path), DateTime.Now);
+
+        byte[]? bgrPixels = null;
+        if (source.Format != PixelFormats.Gray8 && source.Format != PixelFormats.Gray16 && source.Format != PixelFormats.BlackWhite)
+        {
+            var bgr = new FormatConvertedBitmap(source, PixelFormats.Bgr24, null, 0);
+            bgrPixels = new byte[bgr.PixelWidth * bgr.PixelHeight * 3];
+            bgr.CopyPixels(bgrPixels, bgr.PixelWidth * 3, 0);
+        }
+        return new(gray.PixelWidth, gray.PixelHeight, pixels, pose, Path.GetFileName(path), DateTime.Now, BgrPixels: bgrPixels);
     }
 
     public static BitmapSource Bitmap(GrayFrame frame)
     {
-        var bitmap = BitmapSource.Create(frame.Width, frame.Height, 96, 96, PixelFormats.Gray8, null, frame.Pixels, frame.Width);
+        BitmapSource bitmap = frame.BgrPixels is { Length: > 0 } bgr && bgr.Length == frame.Width * frame.Height * 3
+            ? BitmapSource.Create(frame.Width, frame.Height, 96, 96, PixelFormats.Bgr24, null, bgr, frame.Width * 3)
+            : BitmapSource.Create(frame.Width, frame.Height, 96, 96, PixelFormats.Gray8, null, frame.Pixels, frame.Width);
         bitmap.Freeze();
         return bitmap;
     }
 
     public static byte[] EncodePng(GrayFrame frame)
     {
+        if (frame.BgrPixels is { Length: > 0 } bgr && bgr.Length == frame.Width * frame.Height * 3)
+        {
+            using var color = new Mat(frame.Height, frame.Width, MatType.CV_8UC3);
+            Marshal.Copy(bgr, 0, color.Data, bgr.Length);
+            if (!Cv2.ImEncode(".png", color, out byte[] colorEncoded))
+                throw new IOException("OpenCV 彩色 PNG 编码失败。");
+            return colorEncoded;
+        }
         using var gray = new Mat(frame.Height, frame.Width, MatType.CV_8UC1);
         Marshal.Copy(frame.Pixels, 0, gray.Data, frame.Pixels.Length);
         if (!Cv2.ImEncode(".png", gray, out byte[] encoded))
@@ -89,7 +118,9 @@ public static class Vision
         return encoded;
     }
 
-    public static Inspection Inspect(GrayFrame frame)
+    public static Inspection Inspect(GrayFrame frame) => InspectionEngineRegistry.Inspect(frame);
+
+    internal static Inspection InspectFourHole(GrayFrame frame)
     {
         int width = frame.Width, height = frame.Height;
         if (width < 10 || height < 10 || frame.Pixels.Length != width*height) throw new InvalidDataException("无效图像。");

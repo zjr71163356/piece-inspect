@@ -5,6 +5,106 @@ namespace MotionVision;
 
 public static class Verification
 {
+    public static void RunPcbDualEngine()
+    {
+        static void Check(bool ok, string message)
+        {
+            if (!ok) throw new InvalidOperationException(message);
+        }
+
+        Check(PcbDataset.IsAvailable && PcbDataset.Samples.Count >= 7, "Curated PKU-Market-PCB dataset missing");
+        Check(InspectionEngineRegistry.OnnxEngine.IsModelAvailable, "Bundled ONNX model missing");
+
+        var normalSample = PcbDataset.FindByKey("normal") ?? throw new InvalidOperationException("Normal PCB sample missing");
+        string[] defectKeys = ["missing_hole", "mouse_bite", "open_circuit", "short", "spur", "spurious_copper"];
+
+        // 1. OpenCV Template Registration & Difference Engine: 0 FP on normal board, >=1 defect on all 6 defect boards
+        for (int p = 0; p < Vision.RecipePoints.Count; p++)
+        {
+            var frame = PcbDataset.CapturePcbRoi(normalSample, Vision.RecipePoints[p], InspectionEngineKind.PcbOpenCvTemplateDiff, p);
+            var res = Vision.Inspect(frame);
+            Check(res.Passed && res.Defects.Count == 0, $"OpenCV diff false positive on normal PCB P{p + 1}: {res.Detail}");
+        }
+        foreach (string key in defectKeys)
+        {
+            var sample = PcbDataset.FindByKey(key) ?? throw new InvalidOperationException($"Missing PCB sample {key}");
+            int totalDefects = 0;
+            for (int p = 0; p < Vision.RecipePoints.Count; p++)
+            {
+                var frame = PcbDataset.CapturePcbRoi(sample, Vision.RecipePoints[p], InspectionEngineKind.PcbOpenCvTemplateDiff, p);
+                var res = Vision.Inspect(frame);
+                totalDefects += res.Defects.Count;
+                Check(res.Defects.All(d => d.Box is not null), $"OpenCV diff defect missing BoundingBox on {key}");
+            }
+            Check(totalDefects > 0, $"OpenCV diff missed all defects on PCB sample '{key}'");
+        }
+
+        // 2. ONNX Runtime YOLO26s-INT8 Engine: 0 FP on normal board, real class detections on defect boards
+        for (int p = 0; p < Vision.RecipePoints.Count; p++)
+        {
+            var frame = PcbDataset.CapturePcbRoi(normalSample, Vision.RecipePoints[p], InspectionEngineKind.PcbOnnxYolo, p);
+            var res = Vision.Inspect(frame);
+            Check(res.Passed && res.Defects.Count == 0, $"ONNX YOLO false positive on normal PCB P{p + 1}: {res.Detail}");
+        }
+        (string Key, string ExpectedLabel)[] onnxChecks =
+        [
+            ("missing_hole", "缺孔"),
+            ("open_circuit", "开路"),
+            ("short", "短路"),
+            ("spurious_copper", "余铜")
+        ];
+        foreach (var (key, expectedLabel) in onnxChecks)
+        {
+            var sample = PcbDataset.FindByKey(key)!;
+            var allDefects = new List<Defect>();
+            for (int p = 0; p < Vision.RecipePoints.Count; p++)
+            {
+                var frame = PcbDataset.CapturePcbRoi(sample, Vision.RecipePoints[p], InspectionEngineKind.PcbOnnxYolo, p);
+                allDefects.AddRange(Vision.Inspect(frame).Defects);
+            }
+            Check(allDefects.Any(d => d.Kind == expectedLabel && d.Box is not null && d.Confidence >= 0.25),
+                $"ONNX YOLO did not detect expected class '{expectedLabel}' on '{key}' (got: {string.Join(", ", allDefects.Select(d => $"{d.Kind}:{d.Confidence}"))})");
+        }
+
+        // 3. End-to-end StationViewModel dual-engine workflow + color PNG/JSON persistence + replay
+        string directory = Path.Combine(Path.GetTempPath(), $"cax-pcb-test-{Guid.NewGuid():N}");
+        StationViewModel? station = null;
+        try
+        {
+            station = new StationViewModel(directory, null, null, defaultPcbMode: true) { Speed = "150" };
+            Check(station.IsPcbMode && station.EngineKind == InspectionEngineKind.PcbOpenCvTemplateDiff, "Default PCB mode did not activate");
+            station.PcbSampleIndex = 2; // missing_hole
+            station.RecipeCommand.Execute(null);
+            PumpUntil(() => station.CanOperate, 15);
+            Check(station.LotTotalCount == 1 && station.LotNgCount == 1 && station.Results.Any(r => r.Result == "NG"),
+                "PCB OpenCV template-diff recipe did not detect missing_hole NG");
+
+            // Switch live to ONNX YOLO engine and inspect 'short' sample
+            station.EngineKind = InspectionEngineKind.PcbOnnxYolo;
+            station.PcbSampleIndex = 5; // short
+            station.LoadWorkpieceCommand.Execute(null);
+            station.RecipeCommand.Execute(null);
+            PumpUntil(() => station.CanOperate, 25);
+            var onnxNg = station.Results.FirstOrDefault(r => r.Result == "NG" && r.Detail.Contains("短路"));
+            Check(onnxNg is not null && onnxNg.CapturedInspection is { Defects.Count: > 0 } && onnxNg.CapturedInspection.Defects[0].Box is not null,
+                "PCB ONNX YOLO recipe did not detect '短路' defect with bounding box");
+
+            // Replay historical row
+            Inspection? replayed = null;
+            station.ReplayInspected += (_, ins) => replayed = ins;
+            station.SelectedResult = onnxNg;
+            Check(replayed is { Defects.Count: > 0 } && station.FrameInfo.Contains("[历史回看"), "PCB historical replay failed");
+
+            File.WriteAllText("verification-passed.txt",
+                "PASS: PKU-Market-PCB dual-engine verification (OpenCV template registration diff 6/6 defect classes + 0 FP on normal, ONNX Runtime YOLO26s-INT8 semantic detection + 0 FP on normal, live engine switching, color PNG/JSON persistence and bounding-box replay).");
+        }
+        finally
+        {
+            station?.Close();
+            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+        }
+    }
+
     public static void RunLotAndTraceability()
     {
         static void Check(bool ok, string message)

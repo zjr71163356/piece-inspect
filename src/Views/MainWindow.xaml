@@ -4,6 +4,9 @@
         Title="CAX · 三轴视觉检测上位机"
         Width="1420" Height="900" MinWidth="1120" MinHeight="740"
         Background="{StaticResource AppBg}" Foreground="{StaticResource TextPrimary}">
+ <Window.Resources>
+  <BooleanToVisibilityConverter x:Key="BoolToVis"/>
+ </Window.Resources>
  <Grid Margin="14,12,14,12">
   <Grid.RowDefinitions>
    <RowDefinition Height="62"/>
@@ -31,6 +34,9 @@
        </Border>
        <Border Background="#2B1C12" BorderBrush="#9A3412" BorderThickness="1" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
         <TextBlock Text="{Binding LotSummaryText}" FontSize="11" Foreground="#FB923C" FontWeight="SemiBold"/>
+       </Border>
+       <Border Background="#232730" BorderBrush="#393F4D" BorderThickness="1" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
+        <TextBlock Text="{Binding EngineStatusText}" FontSize="11" Foreground="#93C5FD" FontWeight="SemiBold"/>
        </Border>
        <Border Background="#232730" BorderBrush="#393F4D" BorderThickness="1" CornerRadius="4" Padding="7,1" Margin="0,0,6,0">
         <TextBlock Text="{Binding TriggerStatusText}" FontSize="11" Foreground="#E5E7EB"/>
@@ -215,8 +221,22 @@
          <Button Content="{Binding AutoProductionButton}" Style="{StaticResource DarkButton}" BorderBrush="{StaticResource Accent}" FontWeight="SemiBold" Command="{Binding ToggleAutoProductionCommand}" Padding="6,6"/>
         </UniformGrid>
         <Grid Margin="0,1,0,1">
+         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+         <TextBlock Text="引擎" FontSize="11.5" Foreground="{StaticResource TextSecondary}" VerticalAlignment="Center" Margin="3,0,4,0"/>
+         <ComboBox Grid.Column="1" SelectedIndex="{Binding EngineModeIndex}" IsEnabled="{Binding CanOperate}" Margin="2">
+          <ComboBoxItem Content="PCB AOI · OpenCV 模板配准差分"/>
+          <ComboBoxItem Content="PCB AOI · ONNX (YOLO26s-INT8)"/>
+          <ComboBoxItem Content="标准四孔板 · OpenCV 连通域"/>
+         </ComboBox>
+        </Grid>
+        <Grid Margin="0,1,0,1">
          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-         <ComboBox SelectedIndex="{Binding DefectIndex}" IsEnabled="{Binding CanOperate}">
+         <ComboBox ItemsSource="{Binding PcbSampleOptions}" SelectedIndex="{Binding PcbSampleIndex}"
+                   Visibility="{Binding IsPcbMode, Converter={StaticResource BoolToVis}}"
+                   IsEnabled="{Binding CanOperate}" Margin="2"/>
+         <ComboBox SelectedIndex="{Binding DefectIndex}"
+                   Visibility="{Binding IsFourHoleMode, Converter={StaticResource BoolToVis}}"
+                   IsEnabled="{Binding CanOperate}" Margin="2">
           <ComboBoxItem Content="正常孔板"/>
           <ComboBoxItem Content="模拟缺孔（P3）"/>
           <ComboBoxItem Content="模拟孔位偏移（P3）"/>
@@ -246,6 +266,12 @@
          <Button Content="{Binding HardwareArmButton}" Style="{StaticResource DarkButton}" Command="{Binding ToggleHardwareArmCommand}"/>
          <Button Content="发送模拟 IO 脉冲" Style="{StaticResource PrimaryButton}" Command="{Binding EmitHardwarePulseCommand}"/>
         </UniformGrid>
+        <DockPanel Margin="3,6,3,0">
+         <Button DockPanel.Dock="Right" Content="更换 ONNX 模型" Command="{Binding LoadOnnxModelCommand}" Padding="8,4" Margin="6,0,0,0"/>
+         <TextBlock VerticalAlignment="Center" FontSize="11" Foreground="{StaticResource TextSecondary}" TextTrimming="CharacterEllipsis">
+          <Run Text="ONNX 权重："/><Run Text="{Binding OnnxModelName, Mode=OneWay}" FontWeight="SemiBold" Foreground="{StaticResource TextPrimary}"/>
+         </TextBlock>
+        </DockPanel>
         <TextBlock Text="开启硬触发待命后，可先移动三轴再发送模拟脉冲，验证被动回调收图。" Foreground="{StaticResource TextMuted}" FontSize="11" TextWrapping="Wrap" Margin="4,4,4,0"/>
        </StackPanel>
       </TabItem>

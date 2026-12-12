@@ -12,7 +12,8 @@ public partial class App : Application
         bool testTrigger = e.Args.Contains("--self-test-trigger");
         bool testPipeline = e.Args.Contains("--self-test-pipeline");
         bool testLot = e.Args.Contains("--self-test-lot");
-        if (testPlc || testPylon || testTrigger || testPipeline || testLot || e.Args.Contains("--self-test"))
+        bool testPcb = e.Args.Contains("--self-test-pcb");
+        if (testPlc || testPylon || testTrigger || testPipeline || testLot || testPcb || e.Args.Contains("--self-test"))
         {
             try
             {
@@ -21,6 +22,7 @@ public partial class App : Application
                 else if (testTrigger) Verification.RunHardwareTrigger();
                 else if (testPipeline) Verification.RunPipeline();
                 else if (testLot) Verification.RunLotAndTraceability();
+                else if (testPcb) Verification.RunPcbDualEngine();
                 else Verification.Run();
                 Shutdown(0);
             }
@@ -28,5 +30,11 @@ public partial class App : Application
             return;
         }
         new MainWindow().Show();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        InspectionEngineRegistry.OnnxEngine.Dispose();
+        base.OnExit(e);
     }
 }
